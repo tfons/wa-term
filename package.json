@@ -1,0 +1,45 @@
+{
+  "name": "wa-term",
+  "version": "0.1.0",
+  "description": "Cliente de WhatsApp para la terminal (no oficial) basado en Baileys e Ink",
+  "type": "module",
+  "bin": {
+    "wa-term": "dist/index.js"
+  },
+  "main": "dist/index.js",
+  "scripts": {
+    "dev": "tsx src/index.tsx",
+    "build": "tsc -p tsconfig.json",
+    "start": "node dist/index.js",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "check": "npm run typecheck && npm run test",
+    "smoke:pty": "node scripts/pty-driver.mjs demo",
+    "smoke:qr": "node scripts/pty-driver.mjs qr"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "dependencies": {
+    "@whiskeysockets/baileys": "7.2.3",
+    "better-sqlite3": "12.11.1",
+    "ink": "8.0.0",
+    "pino": "10.4.0",
+    "qrcode-terminal": "0.12.0",
+    "react": "19.3.1",
+    "string-width": "8.3.0",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@types/better-sqlite3": "7.6.13",
+    "@types/node": "22.20.8",
+    "@types/qrcode-terminal": "0.12.2",
+    "@types/react": "19.3.4",
+    "@xterm/headless": "^6.0.0",
+    "node-pty": "^1.1.0",
+    "tsx": "4.23.16",
+    "typescript": "7.0.2",
+    "vitest": "5.1.2"
+  }
+}

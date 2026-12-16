@@ -1,0 +1,60 @@
+import { describe, expect, it } from 'vitest';
+import { APP_VERSION, helpText, parseCliArgs } from '../src/cli.js';
+import { loadConfig, saveConfig, defaultConfig } from '../src/config/config.js';
+import { resolvePaths } from '../src/config/paths.js';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+describe('cli', () => {
+  it('parsea opciones válidas', () => {
+    expect(parseCliArgs([])).toMatchObject({ help: false, version: false, pair: null, reset: false, logout: false, home: null, error: null });
+    expect(parseCliArgs(['--help'])).toMatchObject({ help: true });
+    expect(parseCliArgs(['-v'])).toMatchObject({ version: true });
+    expect(parseCliArgs(['--pair', '5491123456789'])).toMatchObject({ pair: '5491123456789', error: null });
+    expect(parseCliArgs(['--pair=5491123456789'])).toMatchObject({ pair: '5491123456789' });
+    expect(parseCliArgs(['--reset', '--home', 'C:\\tmp\\wa'])).toMatchObject({ reset: true, home: 'C:\\tmp\\wa' });
+    expect(parseCliArgs(['--logout'])).toMatchObject({ logout: true });
+  });
+
+  it('reporta errores de opciones', () => {
+    expect(parseCliArgs(['--desconocida']).error).toContain('no reconocida');
+    expect(parseCliArgs(['--pair']).error).toContain('Falta el número');
+    expect(parseCliArgs(['--pair', '--reset']).error).toContain('Falta el número');
+    expect(parseCliArgs(['--home']).error).toContain('Falta la ruta');
+  });
+
+  it('incluye la versión y los avisos en la ayuda', () => {
+    const text = helpText();
+    expect(text).toContain(APP_VERSION);
+    expect(text).toContain('--pair');
+    expect(text).toContain('no oficial');
+    expect(text).toContain('número secundario');
+  });
+});
+
+describe('config y paths', () => {
+  it('resuelve rutas por defecto y con WA_TERM_HOME', () => {
+    const def = resolvePaths({});
+    expect(def.home).toMatch(/\.wa-term$/);
+    expect(def.authDir).toBe(join(def.home, 'auth'));
+    expect(def.dbFile).toBe(join(def.home, 'cache.db'));
+    const custom = resolvePaths({ WA_TERM_HOME: '/tmp/wa-custom' });
+    expect(custom.home).toBe('/tmp/wa-custom');
+    expect(custom.logFile).toBe(join('/tmp/wa-custom', 'logs', 'wa-term.log'));
+  });
+
+  it('carga configuración por defecto si no existe o es inválida', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'wa-term-config-'));
+    try {
+      const file = join(dir, 'config.json');
+      expect(loadConfig(file)).toEqual(defaultConfig);
+      saveConfig(file, { ...defaultConfig, bell: false, historyLimit: 500 });
+      expect(loadConfig(file)).toMatchObject({ bell: false, historyLimit: 500 });
+      saveConfig(file, { ...defaultConfig, historyLimit: 99999 });
+      expect(loadConfig(file)).toEqual(defaultConfig);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});

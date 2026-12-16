@@ -1,0 +1,218 @@
+/**
+ * Conduce la TUI dentro de un pseudo-terminal real (ConPTY en Windows) y
+ * reconstruye la pantalla con un emulador de terminal headless.
+ *   node scripts/pty-driver.mjs demo   → recorre la interfaz con datos simulados
+ *   node scripts/pty-driver.mjs qr     → arranca la app real hasta la pantalla de QR
+ */
+import pty from 'node-pty';
+import xtermHeadless from '@xterm/headless';
+const { Terminal } = xtermHeadless;
+import { spawnSync } from 'node:child_process';
+import { mkdtempSync, rmSync, mkdirSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import process from 'node:process';
+
+const COLS = 108;
+const ROWS = 34;
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const ANSI = /\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07]*\x07|\x1b[()][A-Z0-9]|\x1b[=>]/g;
+const strip = (s) => s.replace(ANSI, '').replace(/\r/g, '');
+
+function killTree(pid) {
+  try {
+    spawnSync('taskkill', ['/pid', String(pid), '/T', '/F'], { stdio: 'ignore' });
+  } catch {
+    /* ignorar */
+  }
+}
+
+function createSession(args, env) {
+  const term = pty.spawn(process.execPath, args, {
+    name: 'xterm-256color',
+    cols: COLS,
+    rows: ROWS,
+    cwd: process.cwd(),
+    env: { ...process.env, FORCE_COLOR: '1', TERM: 'xterm-256color', ...env },
+  });
+  const screen = new Terminal({ cols: COLS, rows: ROWS, allowProposedApi: true, scrollback: 0 });
+  let exited = false;
+  let exitCode = null;
+  term.onExit((e) => {
+    exited = true;
+    exitCode = e.exitCode;
+  });
+  let rawAll = '';
+  term.onData((d) => {
+    rawAll += d;
+    screen.write(d);
+  });
+  const screenText = () => {
+    const active = screen.buffer.active;
+    const lines = [];
+    for (let i = 0; i < ROWS; i++) {
+      const line = active.getLine(i);
+      lines.push(line ? line.translateToString(true) : '');
+    }
+    return lines.join('\n').replace(/\s+$/, '');
+  };
+  const waitFor = async (re, timeoutMs = 15000) => {
+    const start = Date.now();
+    while (Date.now() - start < timeoutMs) {
+      if (re.test(screenText())) return true;
+      await sleep(80);
+    }
+    return false;
+  };
+  return { term, screen, screenText, waitFor, isExited: () => exited, exitCode: () => exitCode, raw: () => rawAll, kill: () => killTree(term.pid) };
+}
+
+async function runDemo() {
+  const s = createSession(['node_modules/tsx/dist/cli.mjs', 'scripts/tui-demo.tsx'], {});
+  const snap = async (label, waitMs = 500) => {
+    await sleep(waitMs);
+    console.log(`\n===== ${label} =====`);
+    console.log(s.screenText());
+  };
+  const key = async (data, waitMs = 180) => {
+    s.term.write(data);
+    await sleep(waitMs);
+  };
+  const type = async (text) => {
+    for (const ch of text) {
+      s.term.write(ch);
+      await sleep(25);
+    }
+  };
+  const finish = async (label) => {
+    await sleep(400);
+    console.log(`\n[fin] ${label}: exited=${s.isExited()} code=${s.exitCode()}`);
+    if (!s.isExited()) {
+      s.kill();
+      process.exitCode = 1;
+    }
+    process.exit(s.isExited() ? 0 : 1);
+  };
+
+  if (!(await s.waitFor(/Chats \(3\)/, 25000))) {
+    console.log('No apareció la lista de chats. Pantalla:\n' + s.screenText() + '\n--- raw ---\n' + strip(s.raw()).slice(-1500));
+    s.kill();
+    process.exit(1);
+  }
+  await snap('inicio (lista de chats)');
+
+  await key('\r');
+  await snap('abrir grupo Familia');
+
+  await type('Hola a todos');
+  await snap('escribiendo en el composer');
+
+  await key('\r');
+  await snap('mensaje enviado');
+
+  // Mensaje de varias líneas con Alt+Enter.
+  await type('Primera linea');
+  await key('\x1b\r');
+  await type('Segunda linea');
+  await snap('Alt+Enter: mensaje multilínea en el composer');
+  await key('\r');
+  await snap('mensaje multilínea enviado');
+
+  // Alt+R: responder citando el mensaje seleccionado (el último).
+  await key('\x1br');
+  await snap('Alt+R: respondiendo al mensaje seleccionado');
+
+  await type('Confirmado');
+  await key('\r');
+  await snap('respuesta enviada');
+
+  // Alt+E: selector de reacción; mover a la derecha y confirmar.
+  await key('\x1be');
+  await snap('Alt+E: selector de reacción');
+  await key('\x1b[C');
+  await key('\x1b[C');
+  await key('\r');
+  await snap('reacción aplicada');
+
+  // Alt+X: editar (solo funciona en mensajes propios de texto).
+  await key('\x1bx');
+  await snap('Alt+X sobre el mensaje propio recién enviado');
+  await key('\x1b');
+
+  // Alt+D: eliminar el mensaje seleccionado (propio → revocar para todos).
+  await key('\x1bd');
+  await snap('Alt+D: confirmación de borrado');
+  await key('y');
+  await snap('mensaje eliminado');
+
+  // Tab a la lista y ayuda.
+  await key('\t');
+  await key('?');
+  await snap('ayuda');
+  await key('x');
+  await snap('cerrar ayuda');
+
+  // Navegar a chats archivados y abrir uno.
+  await key('A');
+  await snap('ver archivados');
+  await key('\r');
+  await snap('abrir chat archivado (Carlos)');
+
+  // Volver a la lista y abrir un chat con nota de voz.
+  await key('\x1b');
+  await sleep(300);
+  await key('\x1b');
+  await snap('volver a la lista');
+
+  // Ctrl+C para salir.
+  await key('\x03', 1500);
+  await finish('Ctrl+C');
+}
+
+async function runQr() {
+  const home = mkdtempSync(join(tmpdir(), 'wa-term-pty-'));
+  const s = createSession(['dist/index.js', '--home', home], { WA_TERM_HOME: home });
+  const snap = async (label, waitMs = 500) => {
+    await sleep(waitMs);
+    console.log(`\n===== ${label} =====`);
+    console.log(s.screenText());
+  };
+
+  const ok = await s.waitFor(/No puedes escanear|Vincula tu WhatsApp/, 30000);
+  if (!ok) {
+    console.log('No apareció la pantalla de QR. Pantalla:\n' + s.screenText() + '\n--- raw ---\n' + strip(s.raw()).slice(-1800));
+    s.kill();
+    rmSync(home, { recursive: true, force: true });
+    process.exit(1);
+  }
+  await snap('pantalla de vinculación con QR real', 500);
+
+  s.term.write('p');
+  await sleep(350);
+  for (const ch of '5491100000000') {
+    s.term.write(ch);
+    await sleep(20);
+  }
+  await snap('prompt de teléfono para vincular');
+
+  // Esc cancela y después salimos con q.
+  s.term.write('\x1b');
+  await sleep(300);
+  s.term.write('q');
+  await sleep(2500);
+  console.log(`\n[fin] salida con q: exited=${s.isExited()} code=${s.exitCode()}`);
+  if (!s.isExited()) {
+    s.kill();
+    process.exitCode = 1;
+  }
+  rmSync(home, { recursive: true, force: true });
+  process.exit(s.isExited() ? 0 : 1);
+}
+
+const scenario = process.argv[2] ?? 'demo';
+if (scenario === 'demo') await runDemo();
+else if (scenario === 'qr') await runQr();
+else {
+  console.error('Escenario desconocido:', scenario);
+  process.exitCode = 1;
+}

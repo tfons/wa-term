@@ -1,0 +1,111 @@
+export const APP_VERSION = '0.1.0';
+
+export interface CliOptions {
+  help: boolean;
+  version: boolean;
+  /** Número (con código de país) para vincular sin QR. */
+  pair: string | null;
+  /** Borra las credenciales locales y sale. */
+  reset: boolean;
+  /** Cierra la sesión en WhatsApp y borra las credenciales locales. */
+  logout: boolean;
+  /** Carpeta de datos alternativa (equivale a WA_TERM_HOME). */
+  home: string | null;
+  error: string | null;
+}
+
+export function parseCliArgs(argv: string[]): CliOptions {
+  const opts: CliOptions = {
+    help: false,
+    version: false,
+    pair: null,
+    reset: false,
+    logout: false,
+    home: null,
+    error: null,
+  };
+
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i]!;
+    const eq = arg.indexOf('=');
+    const flag = eq >= 0 ? arg.slice(0, eq) : arg;
+    const inlineValue = eq >= 0 ? arg.slice(eq + 1) : null;
+
+    switch (flag) {
+      case '-h':
+      case '--help':
+        opts.help = true;
+        break;
+      case '-v':
+      case '--version':
+        opts.version = true;
+        break;
+      case '--reset':
+        opts.reset = true;
+        break;
+      case '--logout':
+        opts.logout = true;
+        break;
+      case '--pair': {
+        const next = argv[i + 1];
+        const value = inlineValue ?? (next !== undefined && !next.startsWith('-') ? (++i, next) : '');
+        if (!value) {
+          opts.error = 'Falta el número después de --pair.';
+          break;
+        }
+        opts.pair = value;
+        break;
+      }
+      case '--home': {
+        const next = argv[i + 1];
+        const value = inlineValue ?? (next !== undefined && !next.startsWith('-') ? (++i, next) : '');
+        if (!value) {
+          opts.error = 'Falta la ruta después de --home.';
+          break;
+        }
+        opts.home = value;
+        break;
+      }
+      default:
+        opts.error = `Opción no reconocida: ${arg}`;
+        break;
+    }
+    if (opts.error) break;
+  }
+
+  return opts;
+}
+
+export function helpText(): string {
+  return `wa-term ${APP_VERSION} — cliente de WhatsApp para la terminal (no oficial)
+
+Uso:
+  wa-term [opciones]
+
+Opciones:
+  --pair <número>     Vincula la sesión con un código de 8 dígitos en lugar de QR.
+                      El número va con código de país y solo dígitos: --pair 5491123456789
+  --logout            Cierra la sesión en WhatsApp y borra las credenciales locales.
+  --reset             Borra las credenciales locales (para empezar de cero).
+  --home <carpeta>    Usa otra carpeta de datos (por defecto ~/.wa-term).
+  -h, --help          Muestra esta ayuda.
+  -v, --version       Muestra la versión.
+
+Datos:
+  Credenciales de sesión:  <home>/auth        (equivale a tu "session token"; no las compartas)
+  Caché de chats/mensajes: <home>/cache.db
+  Logs técnicos:           <home>/logs/wa-term.log
+
+Variables de entorno:
+  WA_TERM_HOME=<carpeta>   Igual que --home.
+  WA_TERM_DEBUG=1          Logs más detallados en el archivo de log.
+
+Primer uso:
+  1. Ejecuta "wa-term" y escanea el QR (o usa --pair).
+  2. La sesión queda guardada: los siguientes arranques reconectan solos.
+  3. Dentro de la app, pulsa "?" para ver todos los atajos.
+
+Aviso: proyecto no oficial basado en Baileys. WhatsApp puede bloquear números
+usados con clientes no oficiales; prueba con un número secundario.
+`;
+}
