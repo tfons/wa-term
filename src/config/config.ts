@@ -30,6 +30,18 @@ export const retentionConfigSchema = z.object({
   pruneMedia: z.boolean(),
 });
 
+export const sendingConfigSchema = z.object({
+  /**
+   * Envíos propios permitidos por minuto. 0 = sin límite.
+   *
+   * No es una defensa contra la detección de WhatsApp —su detección mira
+   * muchas más cosas—, solo evita la ráfaga obvia que produce un script mal
+   * escrito. Por defecto 20, que es holgadamente más de lo que teclea una
+   * persona y muy por debajo de lo que dispara sospechas.
+   */
+  maxPerMinute: z.number().int().min(0).max(600),
+});
+
 export const configSchema = z.object({
   /** Emitir campana (\x07) al recibir mensajes en un chat inactivo. */
   bell: z.boolean(),
@@ -39,11 +51,13 @@ export const configSchema = z.object({
   historyLimit: z.number().int().min(20).max(2000),
   media: mediaConfigSchema,
   retention: retentionConfigSchema,
+  sending: sendingConfigSchema,
 });
 
 export type ViewOnceConfig = z.infer<typeof viewOnceConfigSchema>;
 export type MediaConfig = z.infer<typeof mediaConfigSchema>;
 export type RetentionConfig = z.infer<typeof retentionConfigSchema>;
+export type SendingConfig = z.infer<typeof sendingConfigSchema>;
 export type AppConfig = z.infer<typeof configSchema>;
 
 export const defaultConfig: AppConfig = {
@@ -69,6 +83,9 @@ export const defaultConfig: AppConfig = {
     maxAgeDays: 0,
     pruneMedia: false,
   },
+  sending: {
+    maxPerMinute: 20,
+  },
 };
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -81,6 +98,7 @@ export function cloneDefaultConfig(): AppConfig {
     ...defaultConfig,
     media: { ...defaultConfig.media, viewOnce: { ...defaultConfig.media.viewOnce } },
     retention: { ...defaultConfig.retention },
+    sending: { ...defaultConfig.sending },
   };
 }
 
@@ -93,6 +111,7 @@ export function mergeConfig(raw: unknown): AppConfig {
   const rawMedia = isRecord(raw.media) ? raw.media : {};
   const rawViewOnce = isRecord(rawMedia.viewOnce) ? rawMedia.viewOnce : {};
   const rawRetention = isRecord(raw.retention) ? raw.retention : {};
+  const rawSending = isRecord(raw.sending) ? raw.sending : {};
   const merged = {
     ...cloneDefaultConfig(),
     ...raw,
@@ -102,6 +121,7 @@ export function mergeConfig(raw: unknown): AppConfig {
       viewOnce: { ...defaultConfig.media.viewOnce, ...rawViewOnce },
     },
     retention: { ...defaultConfig.retention, ...rawRetention },
+    sending: { ...defaultConfig.sending, ...rawSending },
   };
   const parsed = configSchema.safeParse(merged);
   return parsed.success ? parsed.data : cloneDefaultConfig();

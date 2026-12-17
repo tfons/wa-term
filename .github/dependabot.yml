@@ -1,0 +1,46 @@
+# Actualizaciones automáticas de dependencias.
+#
+# El motivo de tenerlo: `@whiskeysockets/baileys` habla un protocolo no
+# documentado que WhatsApp cambia sin avisar. Cuando eso pasa, la aplicación no
+# falla con un error claro: deja de aparecer la pantalla de vinculación. Un PR
+# semanal convierte ese fallo silencioso en un aviso.
+#
+# Las actualizaciones de Baileys van agrupadas en un solo PR: el paquete y sus
+# dependencias transitivas (libsignal, protobuf, etc.) se mueven juntos y
+# separarlos daría PRs que no compilan por su cuenta.
+version: 2
+updates:
+  - package-ecosystem: npm
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+    open-pull-requests-limit: 5
+    labels:
+      - dependencias
+    commit-message:
+      prefix: chore
+      include: scope
+    groups:
+      baileys:
+        patterns:
+          - '@whiskeysockets/*'
+          - 'libsignal*'
+          - 'protobufjs*'
+      desarrollo:
+        dependency-type: development
+        patterns:
+          - '*'
+    ignore:
+      # `ink` es la base de toda la TUI: una actualización mayor cambia la
+      # reconciliación del árbol de componentes y merece revisarse a mano.
+      - dependency-name: ink
+        update-types:
+          - version-update:semver-major
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
+    commit-message:
+      prefix: chore

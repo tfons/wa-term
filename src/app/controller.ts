@@ -23,9 +23,10 @@ import { cleanUserPath, MediaStore, mimeForFile } from '../media/store.js';
 import { openDatabase, type Db } from '../store/db.js';
 import { ChatRepo } from '../store/chats.repo.js';
 import { ContactAliasRepo } from '../store/contact-aliases.repo.js';
+import { RateLimiter, rateLimitMessage } from './rate-limit.js';
 import { ContactRepo } from '../store/contacts.repo.js';
 import { MessageRepo } from '../store/messages.repo.js';
-import { buildPreview, deriveChatViews, resolveChatName, totalUnread, type ChatView } from '../store/derive.js';
+import { buildPreview, deriveChatViews, ownReactionJids, resolveChatName, totalUnread, type ChatView } from '../store/derive.js';
 import type { ChatUpsertInput, MessageRecord } from '../store/types.js';
 import {
   extractInlineReaction,
@@ -61,6 +62,14 @@ export interface MeInfo {
   id: string;
   name: string;
   phone: string;
+  /**
+   * Identificador LID de la propia cuenta, o `null` si WhatsApp no lo envió.
+   *
+   * Hace falta en la UI: los mensajes propios pueden llegar indistintamente con
+   * el JID de teléfono o con el LID, y sin ambos la reacción propia no se
+   * reconoce como propia.
+   */
+  lid: string | null;
 }
 
 export interface ChatPresence {
@@ -170,6 +179,8 @@ export class AppController extends EventEmitter<{ notify: [NotificationInfo]; ch
   private readonly messages: MessageRepo;
   private readonly contacts: ContactRepo;
   private readonly aliases: ContactAliasRepo;
+  /** Limitador de ráfagas de envío. No es una defensa real, solo evita lo obvio. */
+  private readonly rateLimiter: RateLimiter;
   private readonly connection: WaConnection;
   private readonly ownsConnection: boolean;
   private readonly mediaStore: MediaStore;
@@ -210,6 +221,7 @@ export class AppController extends EventEmitter<{ notify: [NotificationInfo]; ch
     this.messages = new MessageRepo(this.db);
     this.contacts = new ContactRepo(this.db);
     this.aliases = new ContactAliasRepo(this.db);
+    this.rateLimiter = new RateLimiter({ maxPerMinute: this.config.sending.maxPerMinute });
 
     this.connection =
       deps.connection ??
@@ -412,9 +424,23 @@ export class AppController extends EventEmitter<{ notify: [NotificationInfo]; ch
       this.meLid = bareJid(rawUser.lid ?? '');
       const phone = jidToPhone(rawUser.phoneNumber ?? '') || jidToPhone(rawUser.id);
       const pushName = rawUser.name && rawUser.name !== '~' ? rawUser.name : '';
-      this.me = { id: this.meJid, name: pushName || (phone ? `+${phone}` : fallbackNameForJid(this.meJid)), phone };
+      this.me = { id: this.meJid, name: pushName || (phone ? `+${phone}` : fallbackNameForJid(this.meJid)), phone, lid: this.meLid || null };
       this.refresh();
     });
+  }
+
+  /**
+   * Comprueba el límite de envío y avisa si se alcanzó.
+   *
+   * Devuelve `true` si se puede enviar. Se llama **antes** de tocar el socket:
+   * si el límite está agotado no se molesta a WhatsApp, que es el punto.
+   */
+  private checkSendAllowed(): boolean {
+    const decision = this.rateLimiter.check();
+    if (decision.allowed) return true;
+    this.logger.warn({ retryAfterMs: decision.retryAfterMs }, 'Envío bloqueado por límite de tasa');
+    this.showToast(rateLimitMessage(decision.retryAfterMs, this.rateLimiter.limit), 'error');
+    return false;
   }
 
   private requireSocket(): WASocket | null {
@@ -1206,6 +1232,11 @@ export class AppController extends EventEmitter<{ notify: [NotificationInfo]; ch
       return false;
     }
 
+    // La comprobación de cupo va DESPUÉS de validar el archivo a propósito: si
+    // falta la ruta o el fichero no existe, el usuario debe ver ese error y no
+    // un "límite alcanzado" que lo despiste.
+    if (!this.checkSendAllowed()) return false;
+
     const fileName = basename(absPath);
     const mime = mimeForFile(absPath);
     const kind = attachmentKindFor(mime, fileName);
@@ -1240,6 +1271,7 @@ export class AppController extends EventEmitter<{ notify: [NotificationInfo]; ch
         this.showToast('WhatsApp no confirmó el envío del archivo.', 'error');
         return false;
       }
+      this.rateLimiter.record();
       if (!sent.key?.id) {
         this.showToast('WhatsApp no devolvió el identificador del mensaje.', 'error');
         return false;
@@ -1307,6 +1339,7 @@ export class AppController extends EventEmitter<{ notify: [NotificationInfo]; ch
     if (!chatJid || body.trim() === '') return false;
     const sock = this.requireSocket();
     if (!sock) return false;
+    if (!this.checkSendAllowed()) return false;
 
     try {
       const quotedTarget = quotedId ? this.messages.get(chatJid, quotedId) ?? null : null;
@@ -1316,6 +1349,9 @@ export class AppController extends EventEmitter<{ notify: [NotificationInfo]; ch
         this.showToast('WhatsApp no confirmó el envío del mensaje.', 'error');
         return false;
       }
+      // El cupo se consume solo cuando WhatsApp confirmó: un envío que falla no
+      // debe gastar cupo, o el usuario vería el límite agotado sin haber enviado.
+      this.rateLimiter.record();
       const normalized = normalizeMessage(sent, { meJid: this.meJid });
       if (normalized) {
         // Algunos ecos del servidor no traen contextInfo; conservamos la cita localmente.
@@ -1353,16 +1389,24 @@ export class AppController extends EventEmitter<{ notify: [NotificationInfo]; ch
     if (!chatJid || !msg) return false;
     const sock = this.requireSocket();
     if (!sock) return false;
+    if (!this.checkSendAllowed()) return false;
     try {
       const key = this.messageKeyFor(chatJid, msg);
       await sock.sendMessage(chatJid, { react: { text: emoji, key } });
+      this.rateLimiter.record();
       const actor = this.meJid || 'me';
       const reactions = { ...msg.reactions };
-      const mine = Object.keys(reactions).find((jid) => jid === this.meJid || jid === 'me' || jid === this.meLid);
+      // Se localiza la reacción propia por cualquiera de los JID con los que
+      // WhatsApp identifica a esta cuenta; buscar solo uno dejaba reacciones
+      // huérfanas al quitar el emoji.
+      const previos = ownReactionJids(this.meJid, this.meLid);
+      const mine = Object.keys(reactions).find((jid) => previos.includes(jid));
       if (!emoji) {
         if (mine) delete reactions[mine];
       } else {
-        // Una sola reacción por autor: reemplaza la anterior.
+        // Una sola reacción por autor: reemplaza la anterior. Si la anterior
+        // estaba bajo otro JID propio, se borra para no dejar dos.
+        if (mine && mine !== actor) delete reactions[mine];
         reactions[actor] = emoji;
       }
       this.messages.setReactions(chatJid, targetId, reactions);
@@ -1392,9 +1436,11 @@ export class AppController extends EventEmitter<{ notify: [NotificationInfo]; ch
     if (body === msg.body) return true;
     const sock = this.requireSocket();
     if (!sock) return false;
+    if (!this.checkSendAllowed()) return false;
     try {
       const key = this.messageKeyFor(chatJid, msg);
       await sock.sendMessage(chatJid, { text: body, edit: key });
+      this.rateLimiter.record();
       const nowSec = Math.floor(Date.now() / 1000);
       const edited = normalizeEditedContent(key, { conversation: body } as proto.IMessage, nowSec, { meJid: this.meJid });
       if (edited) this.messages.applyEdit(edited);
@@ -1426,8 +1472,10 @@ export class AppController extends EventEmitter<{ notify: [NotificationInfo]; ch
 
     const sock = this.requireSocket();
     if (!sock) return false;
+    if (!this.checkSendAllowed()) return false;
     try {
       await sock.sendMessage(chatJid, { delete: this.messageKeyFor(chatJid, msg) });
+      this.rateLimiter.record();
       this.messages.markDeleted(chatJid, msg.id);
       if (msg.mediaPath) {
         this.mediaStore.remove(msg.mediaPath);
@@ -1524,8 +1572,11 @@ export class AppController extends EventEmitter<{ notify: [NotificationInfo]; ch
   }
 }
 
-export function createControllerFromEnv(env: NodeJS.ProcessEnv = process.env): { controller: AppController; paths: AppPaths; logger: Logger } {
-  const paths = resolvePaths(env);
+export function createControllerFromEnv(
+  env: NodeJS.ProcessEnv = process.env,
+  profile: string | null = null,
+): { controller: AppController; paths: AppPaths; logger: Logger } {
+  const paths = resolvePaths(env, profile);
   const config = loadConfig(paths.configFile);
   const logger = createLogger(paths.logFile, env.WA_TERM_DEBUG === '1');
   const controller = new AppController({ paths, config, logger });

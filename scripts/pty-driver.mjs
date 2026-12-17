@@ -62,6 +62,7 @@ function killTree(pid) {
 }
 
 function createSession(args, env) {
+  const startedAt = Date.now();
   const term = pty.spawn(process.execPath, args, {
     name: 'xterm-256color',
     cols: COLS,
@@ -77,10 +78,19 @@ function createSession(args, env) {
     exitCode = e.exitCode;
   });
   let rawAll = '';
+  // Guardamos cuándo llegó cada trozo: con el total acumulado no se distingue
+  // "se colgó tras el preámbulo" de "está escribiendo a cuentagotas", y son
+  // problemas distintos.
+  const chunks = [];
   term.onData((d) => {
     rawAll += d;
+    chunks.push({ at: Date.now(), len: d.length });
     screen.write(d);
   });
+  const chunkLog = () => {
+    if (!chunks.length) return '(no llegó ningún trozo)';
+    return chunks.map((c) => `${c.len}B@+${c.at - startedAt}ms`).join(' ');
+  };
   const screenText = () => {
     const active = screen.buffer.active;
     const lines = [];
@@ -94,11 +104,62 @@ function createSession(args, env) {
     const start = Date.now();
     while (Date.now() - start < timeoutMs) {
       if (re.test(screenText())) return true;
+      // Si el hijo muere no tiene sentido seguir esperando: el fallo real es
+      // "no arrancó", no "tardó demasiado", y distinguirlos cambia el arreglo.
+      if (exited) return false;
       await sleep(80);
     }
     return false;
   };
-  return { term, screen, screenText, waitFor, isExited: () => exited, exitCode: () => exitCode, raw: () => rawAll, kill: () => killTree(term.pid) };
+  return { term, screen, screenText, waitFor, chunkLog, isExited: () => exited, exitCode: () => exitCode, raw: () => rawAll, kill: () => killTree(term.pid) };
+}
+
+/**
+ * Vuelca lo que se sabe del hijo cuando no dibujó lo esperado.
+ *
+ * "La pantalla está vacía" es ambiguo y ya nos costó dos ciclos de CI. Este
+ * volcado existe para no volver a adivinar, así que se limita a los hechos
+ * medidos —bytes, trozos, secuencias reconocidas— y NO emite un diagnóstico
+ * de causa: las dos veces que este código se atrevió a culpar a alguien
+ * ("el pty no drena", "ya está dibujando") el log de Windows lo desmintió.
+ */
+function dumpFailure(s, label) {
+  const seen = s.raw();
+  const csi = seen.search(/\u001b\[/);
+  console.log(`No apareció ${label}.`);
+  console.log(`  hijo vivo tras la espera: ${!s.isExited()}`);
+  console.log(`  código de salida: ${s.isExited() ? s.exitCode() : '(aún no ha salido)'}`);
+  console.log(`  bytes recibidos del pseudo-terminal: ${seen.length}`);
+  console.log(`  byte del primer ESC[: ${csi === -1 ? '(no llegó ninguno)' : csi}`);
+  console.log(`  trozos recibidos (tamaño@instante): ${s.chunkLog()}`);
+  console.log(`  entró al buffer alternativo (ESC[?1049h): ${seen.includes('\u001b[?1049h')}`);
+  console.log(`  ocultó el cursor (ESC[?25l): ${seen.includes('\u001b[?25l')}`);
+  console.log(`  sincronización de frame (ESC[?2026h): ${seen.includes('\u001b[?2026h')}`);
+  console.log(`  hubo preámbulo de avisos de Node: ${/^\(node:\d+\) Warning/.test(seen)}`);
+  console.log('--- primeros 300 bytes (para identificar la secuencia) ---');
+  console.log(seen ? JSON.stringify(seen.slice(0, 300)) : '(vacío)');
+  console.log('--- pantalla ---');
+  console.log(s.screenText() || '(vacía)');
+  console.log('--- raw ---');
+  console.log(seen ? strip(seen).slice(-4000) : '(vacío)');
+  // Lo único que se afirma es qué fase del arranque se alcanzó, leyendo las
+  // secuencias que Ink emite en orden. Sin atribuir la causa.
+  if (!s.isExited()) {
+    if (seen.length === 0) {
+      console.log('Fase alcanzada: ninguna, el hijo no escribió nada en toda la espera.');
+    } else if (csi === -1) {
+      console.log('Fase alcanzada: el hijo escribió, pero antes de cualquier secuencia de terminal.');
+    } else if (!seen.includes('\u001b[?1049h')) {
+      console.log('Fase alcanzada: empezó a emitir secuencias, pero no llegó a entrar al buffer alternativo.');
+    } else if (!seen.includes('\u001b[?2026h')) {
+      console.log(
+        'Fase alcanzada: entró al buffer alternativo (ESC[?1049h) y ocultó el cursor, ' +
+          'pero no llegó la sincronización de frame (ESC[?2026h) que Ink emite con el primer render.',
+      );
+    } else {
+      console.log('Fase alcanzada: llegó la sincronización de frame; hubo al menos un render.');
+    }
+  }
 }
 
 async function runDemo() {
@@ -129,7 +190,7 @@ async function runDemo() {
   };
 
   if (!(await s.waitFor(/Chats \(3\)/, 25000))) {
-    console.log('No apareció la lista de chats. Pantalla:\n' + s.screenText() + '\n--- raw ---\n' + strip(s.raw()).slice(-1500));
+    dumpFailure(s, 'la lista de chats');
     s.kill();
     process.exit(1);
   }
@@ -236,7 +297,7 @@ async function runQr() {
 
   const ok = await s.waitFor(/No puedes escanear|Vincula tu WhatsApp/, 30000);
   if (!ok) {
-    console.log('No apareció la pantalla de QR. Pantalla:\n' + s.screenText() + '\n--- raw ---\n' + strip(s.raw()).slice(-1800));
+    dumpFailure(s, 'la pantalla de QR');
     s.kill();
     rmSync(home, { recursive: true, force: true });
     process.exit(1);
