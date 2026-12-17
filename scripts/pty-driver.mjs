@@ -61,8 +61,43 @@ function killTree(pid) {
   }
 }
 
+/**
+ * Se asegura de que el `spawn-helper` de node-pty sea ejecutable.
+ *
+ * Solo macOS lo necesita. En `src/unix/pty.cc` de node-pty el camino de macOS
+ * está dentro de `#if defined(__APPLE__)` y **ejecuta el helper directamente**:
+ *
+ *     argv[0] = strdup(helper_path.c_str());
+ *     pty_posix_spawn(argv, ...);   // posix_spawn(pid, argv[0], ...)
+ *
+ * Linux usa `forkpty` y Windows usa ConPTY, así que ninguno toca ese archivo. El
+ * tarball publicado lo trae en 0644 (`prebuilds/darwin-arm64/spawn-helper`) y el
+ * `post-install.js` de node-pty solo corrige el de `build/Release`, no el de
+ * `prebuilds/` — que es justo el que macOS carga. Sin el bit de ejecución,
+ * `posix_spawn` falla y el smoke muere en el acto.
+ *
+ * En Linux y Windows no hay nada que hacer: la ruta no existe y no se usa.
+ */
+function ensureSpawnHelperExecutable() {
+  if (process.platform !== 'darwin') return;
+  const helper = join(
+    process.cwd(),
+    'node_modules',
+    'node-pty',
+    'prebuilds',
+    `darwin-${process.arch}`,
+    'spawn-helper',
+  );
+  try {
+    if (existsSync(helper)) chmodSync(helper, 0o755);
+  } catch {
+    // Si no se puede ajustar, el fallo real lo reportará posix_spawn.
+  }
+}
+
 function createSession(args, env) {
   const startedAt = Date.now();
+  ensureSpawnHelperExecutable();
   // El hijo corre dentro de un pseudo-terminal de verdad, así que ES
   // interactivo — pero heredaría el `CI=1` de GitHub Actions, y con esa
   // variable Ink decide que no lo es: no entra al buffer alternativo y, en modo
