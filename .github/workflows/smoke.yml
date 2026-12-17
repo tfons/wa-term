@@ -23,6 +23,11 @@ jobs:
   check:
     name: check (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    # Sin límite, un job que se cuelga no lo mata GitHub hasta las 6 horas: se
+    # han visto pasos `Verificar` vivos a los 68 minutos. `npm run check` tarda
+    # ~30 s en local y ~70 s con `npm ci`, así que 10 minutos es holgado y
+    # convierte "colgado sin fin" en "fallo con log".
+    timeout-minutes: 10
     strategy:
       # Sin `fail-fast`: si falla en Linux queremos saber igualmente si Windows
       # también falla, que es lo que distingue "código roto" de "plataforma
@@ -43,9 +48,21 @@ jobs:
       - name: Instalar dependencias
         run: npm ci
 
-      # `check` incluye typecheck + tests + el smoke de PTY. El smoke se omite
-      # con aviso si node-pty no se puede cargar en esa plataforma.
-      - name: Verificar
-        run: npm run check
+      # Los tres pasos van por separado aunque `npm run check` los encadene: un
+      # único paso `Verificar` no distingue "se colgó en los tests" de "se colgó
+      # en el smoke", y esa ambigüedad ya costó dos rondas de diagnóstico.
+      - name: Verificar tipos
+        run: npm run typecheck
+        env:
+          CI: '1'
+
+      - name: Ejecutar tests
+        run: npm run test -- --reporter=default --reporter=github-actions
+        env:
+          CI: '1'
+
+      # El smoke se omite con aviso si node-pty no se puede cargar.
+      - name: Smoke de PTY
+        run: npm run smoke:pty
         env:
           CI: '1'

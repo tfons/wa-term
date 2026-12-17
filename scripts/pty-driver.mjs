@@ -8,7 +8,7 @@ import pty from 'node-pty';
 import xtermHeadless from '@xterm/headless';
 const { Terminal } = xtermHeadless;
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, rmSync, mkdirSync } from 'node:fs';
+import { chmodSync, existsSync, mkdtempSync, rmSync, mkdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import process from 'node:process';
@@ -61,14 +61,59 @@ function killTree(pid) {
   }
 }
 
+/**
+ * Se asegura de que el `spawn-helper` de node-pty sea ejecutable.
+ *
+ * Solo macOS lo necesita. En `src/unix/pty.cc` de node-pty el camino de macOS
+ * está dentro de `#if defined(__APPLE__)` y **ejecuta el helper directamente**:
+ *
+ *     argv[0] = strdup(helper_path.c_str());
+ *     pty_posix_spawn(argv, ...);   // posix_spawn(pid, argv[0], ...)
+ *
+ * Linux usa `forkpty` y Windows usa ConPTY, así que ninguno toca ese archivo. El
+ * tarball publicado lo trae en 0644 (`prebuilds/darwin-arm64/spawn-helper`) y el
+ * `post-install.js` de node-pty solo corrige el de `build/Release`, no el de
+ * `prebuilds/` — que es justo el que macOS carga. Sin el bit de ejecución,
+ * `posix_spawn` falla y el smoke muere en el acto.
+ *
+ * En Linux y Windows no hay nada que hacer: la ruta no existe y no se usa.
+ */
+function ensureSpawnHelperExecutable() {
+  if (process.platform !== 'darwin') return;
+  const helper = join(
+    process.cwd(),
+    'node_modules',
+    'node-pty',
+    'prebuilds',
+    `darwin-${process.arch}`,
+    'spawn-helper',
+  );
+  if (!existsSync(helper)) return;
+  // Sin `try/catch` a propósito: este `chmod` es la diferencia entre arrancar y
+  // morir con `posix_spawnp failed`, y un fallo silencioso aquí ya nos costó una
+  // ronda de CI entera. Un error de permisos debe verse, no tragarse; lo que
+  // toleramos es que el helper no exista (otra plataforma, otro layout).
+  chmodSync(helper, 0o755);
+}
+
 function createSession(args, env) {
   const startedAt = Date.now();
+  ensureSpawnHelperExecutable();
+  // El hijo corre dentro de un pseudo-terminal de verdad, así que ES
+  // interactivo — pero heredaría el `CI=1` de GitHub Actions, y con esa
+  // variable Ink decide que no lo es: no entra al buffer alternativo y, en modo
+  // no interactivo, retiene la salida hasta que el árbol se desmonta. Como una
+  // TUI nunca se desmonta sola, el smoke se quedaba con cero bytes y el proceso
+  // vivo, que es exactamente el síntoma que veíamos en Windows y en macOS.
+  const childEnv = { ...process.env, FORCE_COLOR: '1', TERM: 'xterm-256color', ...env };
+  delete childEnv.CI;
+  delete childEnv.CONTINUOUS_INTEGRATION;
   const term = pty.spawn(process.execPath, args, {
     name: 'xterm-256color',
     cols: COLS,
     rows: ROWS,
     cwd: process.cwd(),
-    env: { ...process.env, FORCE_COLOR: '1', TERM: 'xterm-256color', ...env },
+    env: childEnv,
   });
   const screen = new Terminal({ cols: COLS, rows: ROWS, allowProposedApi: true, scrollback: 0 });
   let exited = false;
