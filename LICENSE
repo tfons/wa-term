@@ -1,0 +1,36 @@
+MIT License
+
+Copyright (c) 2026 Francisco Lugo (@frcisco) y contribuyentes de wa-term
+
+Por la presente se concede permiso, libre de cargos, a cualquier persona que
+obtenga una copia de este software y de los archivos de documentación asociados
+(el "Software"), para tratar el Software sin restricción, incluidos, entre otros,
+los derechos de usar, copiar, modificar, fusionar, publicar, distribuir,
+sublicenciar y/o vender copias del Software, y para permitir a las personas a
+quienes se les proporcione el Software que lo hagan, con sujeción a las
+siguientes condiciones:
+
+El aviso de copyright anterior y este aviso de permiso se incluirán en todas las
+copias o partes sustanciales del Software.
+
+EL SOFTWARE SE PROPORCIONA "TAL CUAL", SIN GARANTÍA DE NINGÚN TIPO, EXPRESA O
+IMPLÍCITA, INCLUIDAS, ENTRE OTRAS, LAS GARANTÍAS DE COMERCIABILIDAD, IDONEIDAD
+PARA UN PROPÓSITO PARTICULAR Y NO INFRACCIÓN. EN NINGÚN CASO LOS AUTORES O
+TITULARES DEL COPYRIGHT SERÁN RESPONSABLES DE NINGUNA RECLAMACIÓN, DAÑO O OTRA
+RESPONSABILIDAD, YA SEA EN UNA ACCIÓN DE CONTRATO, AGRAVIO O DE OTRO MODO, QUE SE
+ORIGINE DE, O ESTÉ EN CONEXIÓN CON EL SOFTWARE O EL USO U OTROS TRATOS EN EL
+SOFTWARE.
+
+---
+
+## Aviso sobre marcas y servicios de terceros
+
+`wa-term` es un cliente **no oficial** para la terminal. No está afiliado,
+asociado, autorizado ni respaldado por Meta Platforms, Inc. ni por WhatsApp.
+
+- "WhatsApp" y el logotipo de WhatsApp son marcas registradas de Meta Platforms, Inc.
+- El proyecto usa [Baileys](https://github.com/WhiskeySockets/Baileys) (MIT) para
+  hablar con el protocolo multi-dispositivo.
+- Utilizar un cliente no oficial puede contravenir los Términos de Servicio de
+  WhatsApp. Úsalo bajo tu propia responsabilidad y, preferentemente, con una
+  cuenta que no sea tu cuenta principal.

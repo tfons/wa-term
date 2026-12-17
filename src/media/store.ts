@@ -1,6 +1,7 @@
-import { copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, readFileSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, extname, join, resolve, sep } from 'node:path';
 import mime from 'mime-types';
+import { ensurePrivateDir, ensurePrivateFile, FILE_MODE } from '../util/perms.js';
 import type { MediaInfo, MessageType } from '../whatsapp/content.js';
 
 /** Extensiones preferidas para los tipos más habituales de WhatsApp. */
@@ -96,9 +97,15 @@ export class MediaStore {
   readonly mediaDir: string;
   private readonly root: string;
 
+  /** Carpeta de medios de un `<home>`, sin crear nada ni leer el disco. */
+  static dirFor(homeDir: string): string {
+    return join(resolve(homeDir), 'media');
+  }
+
   constructor(private readonly homeDir: string) {
     this.root = resolve(homeDir);
     this.mediaDir = join(this.root, 'media');
+    ensurePrivateDir(this.mediaDir);
   }
 
   /** Ruta relativa (con '/') para un medio de un mensaje. */
@@ -119,9 +126,9 @@ export class MediaStore {
   /** Guarda un buffer de forma atómica y devuelve la ruta relativa y el tamaño. */
   save(relativePath: string, buffer: Buffer): { path: string; bytes: number } {
     const full = this.absPath(relativePath);
-    mkdirSync(dirname(full), { recursive: true });
+    ensurePrivateDir(dirname(full));
     const tmp = `${full}.${process.pid}.tmp`;
-    writeFileSync(tmp, buffer);
+    writeFileSync(tmp, buffer, { mode: FILE_MODE });
     try {
       renameSync(tmp, full);
     } catch {
@@ -133,6 +140,7 @@ export class MediaStore {
         /* el temporal se limpia en la próxima descarga */
       }
     }
+    ensurePrivateFile(full);
     return { path: relativePath, bytes: buffer.length };
   }
 

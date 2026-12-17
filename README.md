@@ -36,15 +36,18 @@ y [Ink](https://github.com/vadimdemedes/ink) (interfaz TUI en React).
 
 ## Requisitos
 
-- **Node.js 22 o superior** (probado con 22.17 en Windows 11).
+- **Node.js 22 o superior** (probado con 22.17 en Windows 11 y 24.x en Linux).
 - Terminal interactiva (TTY). Recomendado: Windows Terminal, iTerm2, Kitty, Alacritty o GNOME Terminal.
 - Tamaño mínimo ~80×24; para ver el QR con títulos y ayuda, ~100×40 (el QR ocupa 32–35 líneas).
 - Compilador nativo solo si no hay prebuild de `better-sqlite3` o `sharp` para tu plataforma.
+  En **Linux** esto es lo habitual: instala las herramientas de compilación antes de `npm install`
+  (ver [Instalación en Linux](#instalación-en-linux)).
 
 ## Instalación
 
-```powershell
-cd D:\Fuentes\NODE\wa-term
+```bash
+git clone https://github.com/frcisco/wa-term.git
+cd wa-term
 npm install
 npm run build
 # Opcional: instalar el comando global "wa-term"
@@ -52,6 +55,54 @@ npm link
 ```
 
 Sin `npm link`, ejecuta con `npm run dev` (tsx) o `node dist/index.js`.
+
+### Instalación en Linux
+
+`node-pty` no publica prebuilds para Linux, así que `npm install` necesita compilarlo. Instala las
+herramientas antes:
+
+```bash
+# Debian / Ubuntu
+sudo apt-get install -y build-essential python3
+
+# Fedora / RHEL
+sudo dnf groupinstall -y "Development Tools"
+sudo dnf install -y python3
+
+# Arch
+sudo pacman -S --needed base-devel python
+```
+
+Después, la instalación habitual:
+
+```bash
+npm install
+npm run build
+node dist/index.js
+```
+
+Si `npm install` falla al compilar `node-pty`, revisa que `python3` y `make`/`g++` estén en el
+`PATH`: el error típico menciona `node-gyp` y una carpeta `.cache/node-gyp/<versión>` que no existe.
+`node-pty` solo es **devDependency** (se usa para las pruebas de pseudo-terminal), así que para
+ejecutar la aplicación basta con `npm install --omit=dev` más `npm run build`.
+
+### Instalación en Windows
+
+```powershell
+git clone https://github.com/frcisco/wa-term.git
+cd wa-term
+npm install
+npm run build
+npm link   # opcional
+```
+
+`better-sqlite3`, `sharp` y `node-pty` traen prebuilds para Windows x64, así que normalmente no hace
+falta compilador. Si aparece un error de `node-gyp`, instala las
+[herramientas de compilación de Node](https://github.com/nodejs/node-gyp#on-windows):
+
+```powershell
+npm install --global windows-build-tools   # o instala Visual Studio Build Tools con "Desktop development with C++"
+```
 
 ## Uso
 
@@ -262,6 +313,23 @@ wa-term/
 - Al usar `--reset` o `--logout` se borra `auth/`; las cachés permanecen hasta que las borres
   manualmente o con `--clean-media`.
 
+### Permisos de la carpeta de datos
+
+En Linux y macOS `wa-term` crea `<home>`, `auth/`, `media/` y `logs/` con permisos **0700** (solo tu
+usuario) y los archivos de datos —incluido `logs/wa-term.log`— con **0600**. Se aplica al arrancar,
+así que también corrige una instalación previa que hubiera quedado con permisos laxos.
+
+Si la carpeta ya existía y es accesible por otros usuarios del equipo, la aplicación **no falla**:
+muestra un aviso al iniciar y lo registra en el log. Puedes arreglarlo a mano:
+
+```bash
+chmod 700 ~/.wa-term
+chmod 600 ~/.wa-term/cache.db ~/.wa-term/logs/wa-term.log
+```
+
+En Windows estos bits POSIX no aplican: la protección real la dan los permisos NTFS de tu perfil de
+usuario, y `wa-term` no intenta modificarlos.
+
 ## Solución de problemas
 
 | Síntoma | Qué hacer |
@@ -275,13 +343,15 @@ wa-term/
 | “No se encontró el archivo indicado” al adjuntar | Revisa la ruta (admite `~` y comillas); en Windows puedes arrastrar el archivo a la terminal. |
 | `Alt+V/A/R/E/X/D` no responde | Configura la tecla Option/Alt como Meta en tu terminal o usa Windows Terminal / Kitty. |
 | La app no arranca | Revisa `<home>/logs/wa-term.log` y ejecuta con `WA_TERM_DEBUG=1`. |
+| Aviso de que la carpeta de datos es accesible por otros | Ejecuta `chmod 700 <home>`; la aplicación lo reintenta sola en el siguiente arranque. |
 | Errores al instalar `better-sqlite3` o `sharp` | Usa Node 22 LTS con prebuilds; si falla, instala las build tools de Node. |
+| `npm install` falla compilando `node-pty` en Linux | Falta el toolchain: `sudo apt-get install -y build-essential python3`. `node-pty` solo hace falta para las pruebas, no para ejecutar la app. |
 
 ## Desarrollo y pruebas
 
 ```powershell
 npm run dev          # TUI con tsx y log en ~/.wa-term/logs/wa-term.log
-npm run check        # typecheck + 96 tests de Vitest
+npm run check        # typecheck + 106 tests de Vitest
 npm run build        # compila a dist/
 npm run smoke:pty    # recorre la TUI en un pseudo-terminal real con datos simulados (sin WhatsApp)
 npm run smoke:qr     # arranca la app real hasta la pantalla de QR (requiere build)
@@ -296,6 +366,8 @@ npm run smoke:qr     # arranca la app real hasta la pantalla de QR (requiere bui
   `WAMessage` y `MediaService` (deduplicación, concurrencia, límites y errores).
 - `tests/image.test.ts` cubre el ajuste de tamaño, los medios bloques, ASCII y `prepareImagePreview`
   con imágenes reales generadas con `sharp`.
+- `tests/perms.test.ts` cubre los permisos de la carpeta de datos: creación en 0700/0600, corrección
+  de instalaciones con permisos laxos, el aviso al usuario y que `resolvePaths()` siga siendo puro.
 - `scripts/pty-driver.mjs` usa `node-pty` + `@xterm/headless` (devDependencies) para reconstruir la
   pantalla y comprobar el flujo completo: vista previa de una foto de una sola vez y reapertura
   desde la caché, adjuntar una foto con comentario y toggle de “una sola vez”, mensajes
@@ -312,10 +384,13 @@ npm run smoke:qr     # arranca la app real hasta la pantalla de QR (requiere bui
 - La vista previa muestra el primer fotograma de GIFs y stickers animados; para ver la animación
   pulsa `O` y ábrelos con el visor del sistema.
 - No hay soporte para llamadas, canales (`@newsletter`), estados, pagos ni catálogo Business.
-- La interfaz está en español y probada principalmente en Windows 11 + Windows Terminal.
+- La interfaz está en español. Probada en Windows 11 + Windows Terminal y en Linux x64 (GNOME Terminal).
 - `wa-term` depende de Baileys 7.2.3 fijado; si WhatsApp cambia el protocolo, actualiza la librería.
 
 ## Licencia
 
-MIT (código propio). Baileys y WhatsApp son marcas/software de sus respectivos titulares; este
-proyecto no está afiliado a Meta/WhatsApp.
+MIT. El texto completo está en [LICENSE](LICENSE) y la lista de contribuyentes en
+[CONTRIBUTORS.md](CONTRIBUTORS.md).
+
+Baileys y WhatsApp son marcas/software de sus respectivos titulares; este proyecto no está afiliado
+a Meta/WhatsApp y no está autorizado ni respaldado por ellos.

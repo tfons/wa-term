@@ -4,3 +4,14 @@ coverage/
 *.log
 .env
 .wa-term/
+
+# Documentos de análisis internos (hallazgos, riesgos y plan de cambios).
+# Se ignoran a propósito: el repo público no los publica.
+docs/
+
+# Habilidades de agentes (instrucciones locales de trabajo, no del producto).
+skills/
+
+# Cachés locales de herramientas (npm, cabeceras de node-gyp, homes de prueba).
+.npm-cache/
+.fakehome/

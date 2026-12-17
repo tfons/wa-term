@@ -1,6 +1,6 @@
 import Database from 'better-sqlite3';
-import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
+import { ensurePrivateDir, ensurePrivateFile } from '../util/perms.js';
 
 export type Db = Database.Database;
 
@@ -93,14 +93,26 @@ export function migrate(db: Db): void {
   }
 }
 
-/** Abre (o crea) la base de datos. Usa ':memory:' en tests. */
+/**
+ * Abre (o crea) la base de datos. Usa ':memory:' en tests.
+ *
+ * `cache.db` guarda todo el historial, así que en POSIX se crea con 0600 en una
+ * carpeta 0700. Hay que aplicarlo aquí y no solo en las rutas porque
+ * better-sqlite3 crea el archivo por su cuenta, sin modo. Además, el modo WAL
+ * añade `cache.db-wal` y `cache.db-shm`, que también pueden contener mensajes:
+ * se ajustan después de activar el journal, que es cuando aparecen.
+ */
 export function openDatabase(file: string): Db {
   if (file !== ':memory:') {
-    mkdirSync(dirname(file), { recursive: true });
+    ensurePrivateDir(dirname(file));
   }
   const db = new Database(file);
   if (file !== ':memory:') {
+    ensurePrivateFile(file);
     db.pragma('journal_mode = WAL');
+    // Las sidecar de WAL existen a partir de este punto.
+    ensurePrivateFile(`${file}-wal`);
+    ensurePrivateFile(`${file}-shm`);
   }
   db.pragma('synchronous = NORMAL');
   migrate(db);
