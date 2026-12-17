@@ -62,6 +62,7 @@ function killTree(pid) {
 }
 
 function createSession(args, env) {
+  const startedAt = Date.now();
   const term = pty.spawn(process.execPath, args, {
     name: 'xterm-256color',
     cols: COLS,
@@ -77,10 +78,19 @@ function createSession(args, env) {
     exitCode = e.exitCode;
   });
   let rawAll = '';
+  // Guardamos cuándo llegó cada trozo: con el total acumulado no se distingue
+  // "se colgó tras el preámbulo" de "está escribiendo a cuentagotas", y son
+  // problemas distintos.
+  const chunks = [];
   term.onData((d) => {
     rawAll += d;
+    chunks.push({ at: Date.now(), len: d.length });
     screen.write(d);
   });
+  const chunkLog = () => {
+    if (!chunks.length) return '(no llegó ningún trozo)';
+    return chunks.map((c) => `${c.len}B@+${c.at - startedAt}ms`).join(' ');
+  };
   const screenText = () => {
     const active = screen.buffer.active;
     const lines = [];
@@ -101,7 +111,7 @@ function createSession(args, env) {
     }
     return false;
   };
-  return { term, screen, screenText, waitFor, isExited: () => exited, exitCode: () => exitCode, raw: () => rawAll, kill: () => killTree(term.pid) };
+  return { term, screen, screenText, waitFor, chunkLog, isExited: () => exited, exitCode: () => exitCode, raw: () => rawAll, kill: () => killTree(term.pid) };
 }
 
 /**
@@ -109,24 +119,40 @@ function createSession(args, env) {
  *
  * "La pantalla está vacía" es ambiguo y ya nos costó un ciclo de CI: el mismo
  * mensaje sirve para un proceso que crasheó al arrancar y para uno que sigue
- * vivo sin escribir. Lo primero se arregla en el arranque, lo segundo en el
- * drenaje del pseudo-terminal, así que hay que poder separarlos desde el log.
+ * vivo sin llegar a dibujar. Hay que poder separarlos desde el log.
+ *
+ * Ojo con el tercer caso, que es el que se dio en Windows: un hijo vivo que
+ * escribió unos pocos bytes y se quedó mudo. Eso NO es el pseudo-terminal sin
+ * drenar — si no drenara, no habría bytes. Es el proceso atascado a mitad de
+ * arranque, así que el mensaje nombra ese caso en vez de culpar al pty.
  */
 function dumpFailure(s, label) {
   const seen = s.raw();
+  const csi = seen.search(/\u001b\[/);
   console.log(`No apareció ${label}.`);
   console.log(`  hijo vivo tras la espera: ${!s.isExited()}`);
   console.log(`  código de salida: ${s.isExited() ? s.exitCode() : '(aún no ha salido)'}`);
   console.log(`  bytes recibidos del pseudo-terminal: ${seen.length}`);
+  console.log(`  byte del primer ESC[: ${csi === -1 ? '(no llegó ninguno)' : csi}`);
+  console.log(`  trozos recibidos (tamaño@instante): ${s.chunkLog()}`);
   console.log('--- pantalla ---');
   console.log(s.screenText() || '(vacía)');
   console.log('--- raw ---');
   console.log(seen ? strip(seen).slice(-4000) : '(vacío)');
-  if (!s.isExited() && seen.length === 0) {
-    console.log(
-      'El hijo sigue vivo pero no ha escrito nada: no es un fallo de arranque, ' +
-        'es el pseudo-terminal sin entregar datos (ConPTY no drena la salida).',
-    );
+  if (!s.isExited()) {
+    if (seen.length === 0) {
+      console.log('El hijo sigue vivo y no escribió nada: el pseudo-terminal no ha entregado salida.');
+    } else if (csi === -1) {
+      console.log(
+        `El hijo sigue vivo y escribió ${seen.length} bytes, pero ninguno es la secuencia de ` +
+          'dibujo de Ink (ESC[): se quedó atascado en el arranque, antes del primer frame.',
+      );
+    } else {
+      console.log(
+        'El hijo sigue vivo y ya había empezado a dibujar (llegó un ESC[): el atasco es ' +
+          'posterior al primer frame, no del arranque.',
+      );
+    }
   }
 }
 
