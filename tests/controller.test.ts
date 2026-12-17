@@ -817,3 +817,98 @@ describe('WaConnection · mapeo de códigos de desconexión', () => {
     expect(makeOutgoing(ANA, { text: 'eco' }).key.fromMe).toBe(true);
   });
 });
+
+describe('identidad LID ↔ teléfono', () => {
+  const LID = '99887766554433@lid';
+
+  it('resuelve el nombre de un LID al del contacto de teléfono', () => {
+    const { controller, sock } = ctx;
+    // Solo se conoce el nombre por el JID de teléfono; el chat llega por LID.
+    sock.emit('contacts.upsert', [{ id: BETO, notify: 'Beto', name: 'Beto Guardado' }]);
+    sock.emit('lid-mapping.update', { lid: LID, pn: BETO });
+
+    sock.emit('messages.upsert', {
+      messages: [incomingText(LID, 'hola', { id: 'l1', ts: 1_700_000_100 })],
+      type: 'notify',
+    });
+
+    const snap = controller.getSnapshot();
+    expect(snap.chats.find((c) => c.jid === LID)).toMatchObject({ displayName: 'Beto Guardado' });
+  });
+
+  it('aprende el alias cuando el contacto trae lid y phoneNumber juntos', () => {
+    const { controller, sock } = ctx;
+    sock.emit('messaging-history.set', {
+      chats: [],
+      contacts: [{ id: LID, lid: LID, phoneNumber: BETO, notify: 'Beto', name: 'Beto Guardado' }],
+      messages: [],
+    });
+    sock.emit('messages.upsert', {
+      messages: [incomingText(LID, 'hola', { id: 'l2', ts: 1_700_000_100 })],
+      type: 'notify',
+    });
+    const snap = controller.getSnapshot();
+    expect(snap.chats.find((c) => c.jid === LID)).toMatchObject({ displayName: 'Beto Guardado' });
+  });
+
+  it('aprende el alias desde lidPnMappings del historial', () => {
+    const { controller, sock } = ctx;
+    sock.emit('contacts.upsert', [{ id: BETO, notify: 'Beto', name: 'Beto Guardado' }]);
+    sock.emit('messaging-history.set', {
+      chats: [],
+      contacts: [],
+      messages: [],
+      lidPnMappings: [{ lid: LID, pn: BETO }],
+    });
+    sock.emit('messages.upsert', {
+      messages: [incomingText(LID, 'hola', { id: 'l3', ts: 1_700_000_100 })],
+      type: 'notify',
+    });
+    const snap = controller.getSnapshot();
+    expect(snap.chats.find((c) => c.jid === LID)).toMatchObject({ displayName: 'Beto Guardado' });
+  });
+
+  it('NO fusiona dos identidades distintas aunque compartan nombre', () => {
+    // Guardarraíl central: el alias solo nace de evidencia de WhatsApp. Dos
+    // contactos que casualmente se llaman igual deben seguir siendo dos chats,
+    // con dos nombres independientes.
+    const { controller, sock } = ctx;
+    const otroLid = '11223344556677@lid';
+    sock.emit('contacts.upsert', [
+      { id: BETO, notify: 'Beto', name: 'Juan Pérez' },
+      { id: otroLid, notify: 'Beto', name: 'Juan Pérez' },
+    ]);
+    sock.emit('messages.upsert', {
+      messages: [
+        incomingText(BETO, 'soy beto', { id: 'n1', ts: 1_700_000_100 }),
+        incomingText(otroLid, 'soy otro', { id: 'n2', ts: 1_700_000_200 }),
+      ],
+      type: 'notify',
+    });
+    const snap = controller.getSnapshot();
+    expect(snap.chats.map((c) => c.jid).sort()).toEqual([BETO, otroLid].sort());
+    expect(snap.chats).toHaveLength(2);
+  });
+
+  it('un alias de un LID hacia sí mismo no crea un ciclo', () => {
+    const { controller, sock } = ctx;
+    sock.emit('lid-mapping.update', { lid: LID, pn: LID });
+    sock.emit('messages.upsert', {
+      messages: [incomingText(LID, 'hola', { id: 'l4', ts: 1_700_000_100 })],
+      type: 'notify',
+    });
+    const snap = controller.getSnapshot();
+    expect(snap.chats.find((c) => c.jid === LID)).toBeDefined();
+  });
+
+  it('tolera un mapeo incompleto sin romper el manejador', () => {
+    const { controller, sock } = ctx;
+    sock.emit('lid-mapping.update', { lid: LID });
+    sock.emit('lid-mapping.update', null);
+    sock.emit('messages.upsert', {
+      messages: [incomingText(ANA, 'sigo vivo', { id: 'l5', ts: 1_700_000_100 })],
+      type: 'notify',
+    });
+    expect(controller.getSnapshot().chats.find((c) => c.jid === ANA)).toBeDefined();
+  });
+});

@@ -2,10 +2,12 @@
 import { rmSync } from 'node:fs';
 import { render } from 'ink';
 import { createControllerFromEnv, type AppController } from './app/controller.js';
-import { cleanMediaCache, resetCredentials } from './app/maintenance.js';
+import { cleanMediaCache, pruneHistory, resetCredentials } from './app/maintenance.js';
 import { APP_VERSION, helpText, parseCliArgs } from './cli.js';
 import { App } from './tui/App.js';
+import { loadConfig } from './config/config.js';
 import { resolvePaths, preparePaths } from './config/paths.js';
+import { formatBytes } from './util/format.js';
 
 function waitForOpen(controller: AppController, timeoutMs: number): Promise<boolean> {
   if (controller.getSnapshot().phase === 'open') return Promise.resolve(true);
@@ -63,9 +65,9 @@ async function main(): Promise<void> {
   const paths = resolvePaths(process.env);
   preparePaths(paths);
 
-  const exclusiveFlags = [opts.reset, opts.logout, opts.cleanMedia].filter(Boolean).length;
+  const exclusiveFlags = [opts.reset, opts.logout, opts.cleanMedia, opts.prune].filter(Boolean).length;
   if (exclusiveFlags > 1) {
-    console.error('Usa solo una de estas opciones a la vez: --reset, --logout, --clean-media.');
+    console.error('Usa solo una de estas opciones a la vez: --reset, --logout, --clean-media, --prune.');
     process.exitCode = 1;
     return;
   }
@@ -81,6 +83,24 @@ async function main(): Promise<void> {
     const { mediaDir } = cleanMediaCache(paths);
     console.log(`Caché de medios eliminada: ${mediaDir}`);
     console.log('Los chats y la sesión se conservan; los medios se volverán a descargar al abrirlos.');
+    return;
+  }
+
+  if (opts.prune) {
+    const { retention } = loadConfig(paths.configFile);
+    if (retention.maxMessagesPerChat <= 0 && retention.maxAgeDays <= 0) {
+      console.log('La retención está desactivada: no hay nada que podar.');
+      console.log(`Configura el bloque "retention" en ${paths.configFile} (ver "wa-term --help").`);
+      return;
+    }
+    const report = pruneHistory(paths, retention);
+    console.log(`Mensajes eliminados: ${report.deleted}`);
+    if (retention.pruneMedia) console.log(`Archivos de medios eliminados: ${report.mediaDeleted}`);
+    if (report.vacuumed) {
+      console.log(`Caché compactada: ${formatBytes(report.beforeBytes)} -> ${formatBytes(report.afterBytes)}`);
+    } else if (report.deleted > 0) {
+      console.log('No se pudo compactar la caché; el espacio se reutilizará en próximos mensajes.');
+    }
     return;
   }
 

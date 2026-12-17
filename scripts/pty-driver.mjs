@@ -19,11 +19,45 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const ANSI = /\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07]*\x07|\x1b[()][A-Z0-9]|\x1b[=>]/g;
 const strip = (s) => s.replace(ANSI, '').replace(/\r/g, '');
 
+/**
+ * Mata el proceso del pseudo-terminal y su descendencia.
+ *
+ * En Windows, `taskkill /T` recorre el árbol, que es necesario porque ConPTY
+ * interpone procesos intermedios. En POSIX se manda la señal al **grupo** de
+ * procesos (`-pid`) y no al proceso suelto: `node-pty` deja a los hijos en el
+ * mismo grupo, y matar solo al padre convertiría a la descendencia en huérfanos
+ * que mantienen ocupado el PTY y hacen que el script parezca colgado.
+ *
+ * Se manda SIGTERM primero y SIGKILL después por si algún hijo ignora la
+ * primera: la diferencia es entre esperar y no esperar, pero no entre limpiar y
+ * dejar basura.
+ */
 function killTree(pid) {
+  if (!pid) return;
   try {
-    spawnSync('taskkill', ['/pid', String(pid), '/T', '/F'], { stdio: 'ignore' });
+    if (process.platform === 'win32') {
+      spawnSync('taskkill', ['/pid', String(pid), '/T', '/F'], { stdio: 'ignore' });
+      return;
+    }
+    try {
+      process.kill(-pid, 'SIGTERM');
+    } catch {
+      // El grupo ya no existe o nunca se creó como tal: se intenta el proceso.
+      try {
+        process.kill(pid, 'SIGTERM');
+      } catch {
+        /* ya había terminado */
+      }
+    }
+    setTimeout(() => {
+      try {
+        process.kill(-pid, 'SIGKILL');
+      } catch {
+        /* ya había terminado */
+      }
+    }, 500).unref?.();
   } catch {
-    /* ignorar */
+    /* ignorar: la limpieza nunca debe tumbar el script */
   }
 }
 

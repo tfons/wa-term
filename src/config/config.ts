@@ -21,6 +21,15 @@ export const mediaConfigSchema = z.object({
   viewOnce: viewOnceConfigSchema,
 });
 
+export const retentionConfigSchema = z.object({
+  /** Mensajes a conservar por chat. 0 = sin límite. */
+  maxMessagesPerChat: z.number().int().min(0).max(100_000),
+  /** Días a conservar. 0 = sin límite. */
+  maxAgeDays: z.number().int().min(0).max(3650),
+  /** Borrar también los archivos de media al podar. */
+  pruneMedia: z.boolean(),
+});
+
 export const configSchema = z.object({
   /** Emitir campana (\x07) al recibir mensajes en un chat inactivo. */
   bell: z.boolean(),
@@ -29,10 +38,12 @@ export const configSchema = z.object({
   /** Número de mensajes a cargar por conversación. */
   historyLimit: z.number().int().min(20).max(2000),
   media: mediaConfigSchema,
+  retention: retentionConfigSchema,
 });
 
 export type ViewOnceConfig = z.infer<typeof viewOnceConfigSchema>;
 export type MediaConfig = z.infer<typeof mediaConfigSchema>;
+export type RetentionConfig = z.infer<typeof retentionConfigSchema>;
 export type AppConfig = z.infer<typeof configSchema>;
 
 export const defaultConfig: AppConfig = {
@@ -49,6 +60,15 @@ export const defaultConfig: AppConfig = {
       markViewed: true,
     },
   },
+  // Por defecto NO se poda nada: activar la retención borra historial y eso
+  // tiene que ser una decisión del usuario, no una sorpresa tras actualizar.
+  // Para quien quiera que la caché no crezca sin control, unos valores
+  // razonables son 5000 mensajes por chat, 365 días y pruneMedia: true.
+  retention: {
+    maxMessagesPerChat: 0,
+    maxAgeDays: 0,
+    pruneMedia: false,
+  },
 };
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -60,17 +80,19 @@ export function cloneDefaultConfig(): AppConfig {
   return {
     ...defaultConfig,
     media: { ...defaultConfig.media, viewOnce: { ...defaultConfig.media.viewOnce } },
+    retention: { ...defaultConfig.retention },
   };
 }
 
 /**
- * Completa los huecos de una configuración antigua (sin bloque `media`) con
- * los valores por defecto, validando el resultado con zod.
+ * Completa los huecos de una configuración antigua (sin bloque `media` ni
+ * `retention`) con los valores por defecto, validando el resultado con zod.
  */
 export function mergeConfig(raw: unknown): AppConfig {
   if (!isRecord(raw)) return cloneDefaultConfig();
   const rawMedia = isRecord(raw.media) ? raw.media : {};
   const rawViewOnce = isRecord(rawMedia.viewOnce) ? rawMedia.viewOnce : {};
+  const rawRetention = isRecord(raw.retention) ? raw.retention : {};
   const merged = {
     ...cloneDefaultConfig(),
     ...raw,
@@ -79,6 +101,7 @@ export function mergeConfig(raw: unknown): AppConfig {
       ...rawMedia,
       viewOnce: { ...defaultConfig.media.viewOnce, ...rawViewOnce },
     },
+    retention: { ...defaultConfig.retention, ...rawRetention },
   };
   const parsed = configSchema.safeParse(merged);
   return parsed.success ? parsed.data : cloneDefaultConfig();

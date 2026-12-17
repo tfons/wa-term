@@ -218,4 +218,88 @@ export class MessageRepo {
     const row = this.db.prepare('SELECT COUNT(*) AS n FROM messages WHERE chat_jid = ?').get(chatJid) as { n: number };
     return row.n;
   }
+
+  // ------------------------------------------------------------ retención
+
+  /**
+   * Borra los mensajes que sobran en un chat y devuelve sus rutas de media
+   * para que quien llame decida si borra también los archivos.
+   *
+   * Los dos criterios son independientes y se aplican juntos: un mensaje se
+   * borra si está por encima del límite **o** si es más antiguo que la edad
+   * máxima. Pasar 0 en cualquiera de los dos lo desactiva (`LIMIT -1` en
+   * SQLite significa "sin límite").
+   *
+   * Se conservan los `limit` más recientes por `timestamp DESC, rowid DESC`,
+   * que es el mismo orden con el que se leen las conversaciones: así lo que se
+   * ve en pantalla nunca desaparece por una poda.
+   *
+   * Devolver las rutas y no borrar los archivos aquí es deliberado: el repo no
+   * conoce el sistema de archivos, y una caída entre el DELETE y el unlink
+   * dejaría huérfanos, no datos corruptos.
+   */
+  pruneChat(
+    chatJid: string,
+    opts: { maxMessages?: number; maxAgeDays?: number; now?: number } = {},
+  ): { deleted: number; mediaPaths: string[] } {
+    const maxMessages = Math.max(0, Math.trunc(opts.maxMessages ?? 0));
+    const maxAgeDays = Math.max(0, Math.trunc(opts.maxAgeDays ?? 0));
+    if (maxMessages <= 0 && maxAgeDays <= 0) return { deleted: 0, mediaPaths: [] };
+
+    const now = opts.now ?? Math.floor(Date.now() / 1000);
+    const cutoff = maxAgeDays > 0 ? now - maxAgeDays * 86_400 : null;
+
+    // Se recogen las rutas ANTES del DELETE: después ya no hay filas de las que
+    // sacarlas, y el archivo quedaría en disco sin nadie que lo reclame.
+    const mediaPaths = this.db
+      .prepare(
+        `SELECT media_path FROM messages
+         WHERE chat_jid = @chatJid
+           AND media_path IS NOT NULL
+           AND (
+             (@cutoff IS NOT NULL AND timestamp < @cutoff)
+             OR (@maxMessages > 0 AND id NOT IN (
+                  SELECT id FROM messages WHERE chat_jid = @chatJid
+                  ORDER BY timestamp DESC, rowid DESC LIMIT @maxMessages
+                ))
+           )`,
+      )
+      .all({ chatJid, cutoff, maxMessages })
+      .map((row) => (row as { media_path: string }).media_path);
+
+    const result = this.db
+      .prepare(
+        `DELETE FROM messages
+         WHERE chat_jid = @chatJid
+           AND (
+             (@cutoff IS NOT NULL AND timestamp < @cutoff)
+             OR (@maxMessages > 0 AND id NOT IN (
+                  SELECT id FROM messages WHERE chat_jid = @chatJid
+                  ORDER BY timestamp DESC, rowid DESC LIMIT @maxMessages
+                ))
+           )`,
+      )
+      .run({ chatJid, cutoff, maxMessages });
+
+    return { deleted: result.changes, mediaPaths };
+  }
+
+  /**
+   * Aplica `pruneChat` a todos los chats. Devuelve el total borrado y las rutas
+   * de los medios que quedaron sin mensaje dueño.
+   */
+  pruneAll(opts: { maxMessages?: number; maxAgeDays?: number; now?: number } = {}): { deleted: number; mediaPaths: string[] } {
+    const chats = this.db.prepare('SELECT DISTINCT chat_jid AS jid FROM messages').all() as Array<{ jid: string }>;
+    let deleted = 0;
+    const mediaPaths: string[] = [];
+    const tx = this.db.transaction(() => {
+      for (const { jid } of chats) {
+        const r = this.pruneChat(jid, opts);
+        deleted += r.deleted;
+        mediaPaths.push(...r.mediaPaths);
+      }
+    });
+    tx();
+    return { deleted, mediaPaths };
+  }
 }
