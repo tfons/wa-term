@@ -17,7 +17,7 @@ import { basename, isAbsolute, resolve } from 'node:path';
 import open from 'open';
 import type { Logger } from 'pino';
 import { loadConfig, type AppConfig } from '../config/config.js';
-import { resolvePaths, type AppPaths } from '../config/paths.js';
+import { permissionsWarning, resolvePaths, type AppPaths } from '../config/paths.js';
 import { MediaDownloadError, MediaService } from '../media/service.js';
 import { cleanUserPath, MediaStore, mimeForFile } from '../media/store.js';
 import { openDatabase, type Db } from '../store/db.js';
@@ -281,6 +281,12 @@ export class AppController extends EventEmitter<{ notify: [NotificationInfo]; ch
    * emparejamiento por teléfono en cuanto el socket está listo.
    */
   async start(pairPhone?: string): Promise<void> {
+    // Aviso (no bloqueante) si la carpeta de datos es legible por otros usuarios.
+    const warning = permissionsWarning(this.paths);
+    if (warning) {
+      this.logger.warn({ home: this.paths.home }, warning);
+      this.showToast(warning, 'error');
+    }
     if (pairPhone) await this.connection.pairWithPhone(pairPhone);
     else await this.connection.start();
     this.refresh();
