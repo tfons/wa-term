@@ -63,12 +63,21 @@ function killTree(pid) {
 
 function createSession(args, env) {
   const startedAt = Date.now();
+  // El hijo corre dentro de un pseudo-terminal de verdad, así que ES
+  // interactivo — pero heredaría el `CI=1` de GitHub Actions, y con esa
+  // variable Ink decide que no lo es: no entra al buffer alternativo y, en modo
+  // no interactivo, retiene la salida hasta que el árbol se desmonta. Como una
+  // TUI nunca se desmonta sola, el smoke se quedaba con cero bytes y el proceso
+  // vivo, que es exactamente el síntoma que veíamos en Windows y en macOS.
+  const childEnv = { ...process.env, FORCE_COLOR: '1', TERM: 'xterm-256color', ...env };
+  delete childEnv.CI;
+  delete childEnv.CONTINUOUS_INTEGRATION;
   const term = pty.spawn(process.execPath, args, {
     name: 'xterm-256color',
     cols: COLS,
     rows: ROWS,
     cwd: process.cwd(),
-    env: { ...process.env, FORCE_COLOR: '1', TERM: 'xterm-256color', ...env },
+    env: childEnv,
   });
   const screen = new Terminal({ cols: COLS, rows: ROWS, allowProposedApi: true, scrollback: 0 });
   let exited = false;
