@@ -91,8 +91,15 @@ describe('permisos de la carpeta de datos', () => {
   });
 
   it('ensurePrivateDir no lanza aunque no pueda ajustar el modo', () => {
-    // Una ruta imposible de crear: la función debe tragarse el error.
-    expect(() => ensurePrivateDir('/proc/wa-term-imposible/sub')).not.toThrow();
+    // Un fichero ocupando el nombre del directorio padre: el mkdir recursivo
+    // falla con ENOTDIR y la función debe tragarse el error. Se usa un
+    // bloqueador real en vez de una ruta del sistema porque en Node 22
+    // `mkdirSync(..., { recursive: true })` bajo /proc no falla: se queda
+    // dentro del C++ reintentando para siempre. El `try/catch` de la función
+    // nunca llega a ejecutarse y el test cuelga con la CPU al 100%.
+    const blocker = join(tempDir(), 'ocupado');
+    writeFileSync(blocker, '');
+    expect(() => ensurePrivateDir(join(blocker, 'sub'))).not.toThrow();
   });
 
   it.skipIf(!posix)('createLogger crea el log en 0600 y su carpeta en 0700', () => {
