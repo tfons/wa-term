@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { APP_VERSION, helpText, parseCliArgs } from '../src/cli.js';
 import { loadConfig, saveConfig, defaultConfig } from '../src/config/config.js';
 import { resolvePaths } from '../src/config/paths.js';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -15,6 +15,8 @@ describe('cli', () => {
     expect(parseCliArgs(['--pair=5491123456789'])).toMatchObject({ pair: '5491123456789' });
     expect(parseCliArgs(['--reset', '--home', 'C:\\tmp\\wa'])).toMatchObject({ reset: true, home: 'C:\\tmp\\wa' });
     expect(parseCliArgs(['--logout'])).toMatchObject({ logout: true });
+    expect(parseCliArgs(['--clean-media'])).toMatchObject({ cleanMedia: true, reset: false, logout: false });
+    expect(parseCliArgs([])).toMatchObject({ cleanMedia: false });
   });
 
   it('reporta errores de opciones', () => {
@@ -28,8 +30,10 @@ describe('cli', () => {
     const text = helpText();
     expect(text).toContain(APP_VERSION);
     expect(text).toContain('--pair');
+    expect(text).toContain('--clean-media');
     expect(text).toContain('no oficial');
     expect(text).toContain('número secundario');
+    expect(APP_VERSION).toBe('0.2.0');
   });
 });
 
@@ -52,6 +56,43 @@ describe('config y paths', () => {
       saveConfig(file, { ...defaultConfig, bell: false, historyLimit: 500 });
       expect(loadConfig(file)).toMatchObject({ bell: false, historyLimit: 500 });
       saveConfig(file, { ...defaultConfig, historyLimit: 99999 });
+      expect(loadConfig(file)).toEqual(defaultConfig);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('completa el bloque media en configuraciones antiguas sin romperlas', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'wa-term-config-'));
+    try {
+      const file = join(dir, 'config.json');
+      // Config de la v0.1.0: sin bloque `media`.
+      writeFileSync(file, JSON.stringify({ bell: false, notifications: true, historyLimit: 500 }), 'utf8');
+      const loaded = loadConfig(file);
+      expect(loaded).toEqual({
+        bell: false,
+        notifications: true,
+        historyLimit: 500,
+        media: defaultConfig.media,
+      });
+
+      // Bloque parcial: se completan solo los huecos.
+      writeFileSync(
+        file,
+        JSON.stringify({ bell: true, notifications: false, historyLimit: 100, media: { maxUploadMb: 25, viewOnce: { markViewed: false } } }),
+        'utf8',
+      );
+      const partial = loadConfig(file);
+      expect(partial.media).toEqual({
+        autoDownloadImages: true,
+        maxDownloadMb: 100,
+        maxUploadMb: 25,
+        terminalPreview: true,
+        viewOnce: { downloadOnArrival: true, markViewed: false },
+      });
+
+      // Valor inválido: se vuelve a los valores por defecto.
+      writeFileSync(file, JSON.stringify({ bell: false, media: { maxDownloadMb: -3 } }), 'utf8');
       expect(loadConfig(file)).toEqual(defaultConfig);
     } finally {
       rmSync(dir, { recursive: true, force: true });

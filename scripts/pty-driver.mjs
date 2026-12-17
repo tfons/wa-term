@@ -104,6 +104,16 @@ async function runDemo() {
   await key('\r');
   await snap('abrir grupo Familia');
 
+  // Alt+V sobre la foto de una sola vez (es el último mensaje, seleccionado por defecto).
+  await key('\x1bv', 900);
+  await snap('Alt+V: vista previa de la foto de una sola vez', 1300);
+  await key('\x1b');
+  await snap('Esc: cerrar la vista previa');
+  await key('\x1bv', 900);
+  await snap('Alt+V otra vez: se reabre desde la caché', 900);
+  await key('\x1b');
+  await sleep(250);
+
   await type('Hola a todos');
   await snap('escribiendo en el composer');
 
@@ -117,6 +127,18 @@ async function runDemo() {
   await snap('Alt+Enter: mensaje multilínea en el composer');
   await key('\r');
   await snap('mensaje multilínea enviado');
+
+  // Alt+A: adjuntar una foto con comentario (y probar el toggle "una sola vez").
+  await key('\x1ba');
+  await snap('Alt+A: overlay para adjuntar archivo');
+  await type(join(tmpdir(), 'wa-term-demo-attach.jpg'));
+  await key('\t');
+  await type('Receta de la abuela');
+  await key('\x1bs'); // Alt+S: marcar "una sola vez"
+  await snap('formulario de adjuntar completo (una sola vez marcado)');
+  await key('\x1bs'); // Alt+S otra vez: desmarcar para enviar normal
+  await key('\r', 1500);
+  await snap('foto adjuntada y enviada', 900);
 
   // Alt+R: responder citando el mensaje seleccionado (el último).
   await key('\x1br');

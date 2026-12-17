@@ -1,6 +1,6 @@
 import { shouldUpgradeStatus, type MediaInfo, type MessageStatus, type MessageType, type NormalizedMessage, type QuotedInfo } from '../whatsapp/content.js';
 import type { Db } from './db.js';
-import type { MessageRecord } from './types.js';
+import type { MediaState, MessageRecord } from './types.js';
 
 interface MessageRow {
   id: string;
@@ -17,6 +17,12 @@ interface MessageRow {
   deleted: number;
   edited_at: number | null;
   raw: string | null;
+  view_once: number;
+  media_state: string;
+  media_path: string | null;
+  media_bytes: number | null;
+  downloaded_at: number | null;
+  view_once_viewed: number;
 }
 
 function parseJson<T>(text: string | null, fallback: T): T {
@@ -44,6 +50,12 @@ function mapMessage(row: MessageRow): MessageRecord {
     deleted: !!row.deleted,
     editedAt: row.edited_at,
     raw: row.raw,
+    viewOnce: !!row.view_once,
+    mediaState: (row.media_state as MediaState) ?? 'none',
+    mediaPath: row.media_path,
+    mediaBytes: row.media_bytes,
+    downloadedAt: row.downloaded_at,
+    viewOnceViewed: !!row.view_once_viewed,
   };
 }
 
@@ -76,7 +88,8 @@ export class MessageRepo {
 
   /**
    * Inserta o actualiza un mensaje recibido. En conflicto nunca degrada el
-   * estado del acuse y conserva las reacciones ya guardadas.
+   * estado del acuse, conserva las reacciones y no pisa el estado de la caché
+   * de medios (descarga / acuse viewed).
    */
   upsert(msg: NormalizedMessage, opts: { raw?: string | null } = {}): void {
     const existing = this.get(msg.chatJid, msg.id);
@@ -84,10 +97,11 @@ export class MessageRepo {
     if (existing && msg.fromMe) {
       status = shouldUpgradeStatus(existing.status, msg.status) ? msg.status : existing.status;
     }
+    const viewOnce = msg.media?.viewOnce ? 1 : 0;
     this.db
       .prepare(
-        `INSERT INTO messages (id, chat_jid, sender_jid, from_me, type, body, timestamp, status, quoted_json, media_json, deleted, edited_at, raw)
-         VALUES (@id, @chatJid, @senderJid, @fromMe, @type, @body, @timestamp, @status, @quotedJson, @mediaJson, @deleted, @editedAt, @raw)
+        `INSERT INTO messages (id, chat_jid, sender_jid, from_me, type, body, timestamp, status, quoted_json, media_json, deleted, edited_at, raw, view_once)
+         VALUES (@id, @chatJid, @senderJid, @fromMe, @type, @body, @timestamp, @status, @quotedJson, @mediaJson, @deleted, @editedAt, @raw, @viewOnce)
          ON CONFLICT(chat_jid, id) DO UPDATE SET
            sender_jid = excluded.sender_jid,
            from_me = excluded.from_me,
@@ -99,7 +113,8 @@ export class MessageRepo {
            media_json = excluded.media_json,
            deleted = excluded.deleted,
            edited_at = excluded.edited_at,
-           raw = COALESCE(excluded.raw, messages.raw)`,
+           raw = COALESCE(excluded.raw, messages.raw),
+           view_once = MAX(messages.view_once, excluded.view_once)`,
       )
       .run({
         id: msg.id,
@@ -115,6 +130,7 @@ export class MessageRepo {
         deleted: msg.deleted ? 1 : 0,
         editedAt: msg.editedAt,
         raw: opts.raw ?? null,
+        viewOnce,
       });
   }
 
@@ -160,6 +176,34 @@ export class MessageRepo {
     this.db
       .prepare('UPDATE messages SET reactions_json = ? WHERE chat_jid = ? AND id = ?')
       .run(JSON.stringify(reactions), chatJid, id);
+  }
+
+  // ------------------------------------------------------------ caché de medios
+
+  /** Registra que el archivo existe en la caché local. */
+  setMediaDownloaded(chatJid: string, id: string, info: { path: string; bytes: number; downloadedAt?: number }): void {
+    this.db
+      .prepare(
+        `UPDATE messages SET media_state = 'downloaded', media_path = ?, media_bytes = ?, downloaded_at = ?
+         WHERE chat_jid = ? AND id = ?`,
+      )
+      .run(info.path, info.bytes, info.downloadedAt ?? Math.floor(Date.now() / 1000), chatJid, id);
+  }
+
+  /** Cambia el estado de la caché (pending, missing, error, none). */
+  setMediaState(chatJid: string, id: string, state: MediaState, opts: { clearPath?: boolean } = {}): void {
+    if (opts.clearPath) {
+      this.db
+        .prepare("UPDATE messages SET media_state = ?, media_path = NULL, media_bytes = NULL WHERE chat_jid = ? AND id = ?")
+        .run(state, chatJid, id);
+    } else {
+      this.db.prepare('UPDATE messages SET media_state = ? WHERE chat_jid = ? AND id = ?').run(state, chatJid, id);
+    }
+  }
+
+  /** Marca que ya se envió el acuse "viewed" de un mensaje de una sola vez. */
+  markViewOnceViewed(chatJid: string, id: string): void {
+    this.db.prepare('UPDATE messages SET view_once_viewed = 1 WHERE chat_jid = ? AND id = ?').run(chatJid, id);
   }
 
   delete(chatJid: string, id: string): void {

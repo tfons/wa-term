@@ -6,6 +6,7 @@ import type { MessageRecord } from '../store/types.js';
 import { formatChatTime, padEndVisible, truncate, truncateStart, visibleWidth } from '../util/format.js';
 import { QUICK_REACTIONS } from './emojis.js';
 import { ConnectScreen } from './ConnectScreen.js';
+import { ImagePreview } from './ImagePreview.js';
 import { renderMessageLines, windowLines, windowStart, type RenderLine } from './render.js';
 import { theme, toneColor } from './theme.js';
 
@@ -14,9 +15,13 @@ type Focus = 'sidebar' | 'conversation';
 type Overlay =
   | { kind: 'help' }
   | { kind: 'newchat' }
+  | { kind: 'image'; targetId: string }
+  | { kind: 'attach' }
   | { kind: 'react'; targetId: string }
   | { kind: 'delete'; targetId: string }
   | { kind: 'edit'; targetId: string };
+
+type AttachField = 'path' | 'caption';
 
 const HELP_SECTIONS: Array<{ title: string; entries: Array<[string, string]> }> = [
   {
@@ -39,6 +44,8 @@ const HELP_SECTIONS: Array<{ title: string; entries: Array<[string, string]> }> 
       ['↑/↓ · PgUp/PgDn', 'Seleccionar un mensaje (más antiguo / más reciente)'],
       ['Enter', 'Enviar el mensaje'],
       ['Alt+Enter o Ctrl+J', 'Insertar un salto de línea'],
+      ['Alt+V', 'Ver el medio seleccionado (descarga si hace falta)'],
+      ['Alt+A', 'Adjuntar un archivo (foto, vídeo, audio o documento)'],
       ['Alt+R', 'Responder citando el mensaje seleccionado'],
       ['Alt+E', 'Reaccionar al mensaje seleccionado'],
       ['Alt+X', 'Editar un mensaje propio de texto'],
@@ -49,11 +56,24 @@ const HELP_SECTIONS: Array<{ title: string; entries: Array<[string, string]> }> 
     ],
   },
   {
+    title: 'Medios',
+    entries: [
+      ['Alt+V', 'Descarga y abre el medio seleccionado'],
+      ['O', 'En la vista previa: abrir con el visor del sistema'],
+      ['Esc', 'En la vista previa: cerrar y volver al chat'],
+      ['Alt+A → Tab', 'Adjuntar: alternar entre ruta y comentario'],
+      ['Alt+A → Alt+S', 'Adjuntar: enviar como "ver una sola vez" (imagen/vídeo/audio)'],
+      ['', ''],
+      ['', 'Las fotos de una sola vez se guardan en la caché local antes de'],
+      ['', 'enviar el acuse "visto", así puedes volver a verlas siempre.'],
+    ],
+  },
+  {
     title: 'General',
     entries: [
       ['Ctrl+C', 'Salir en cualquier momento'],
       ['', ''],
-      ['', 'Los mensajes nuevos se guardan en una caché local (SQLite).'],
+      ['', 'Los mensajes y medios se guardan en una caché local (~/.wa-term).'],
       ['', 'Sesión: las credenciales viven en la carpeta de datos; no las compartas.'],
     ],
   },
@@ -278,6 +298,12 @@ export function App({ controller }: { controller: AppController }) {
   const [selectedMessageId, setSelectedMessageId] = useState<string | null>(null);
   const [reactIndex, setReactIndex] = useState(0);
   const [prompt, setPrompt] = useState('');
+  // Formulario de adjuntar archivo (Alt+A).
+  const [attachPath, setAttachPath] = useState('');
+  const [attachCaption, setAttachCaption] = useState('');
+  const [attachField, setAttachField] = useState<AttachField>('path');
+  const [attachViewOnce, setAttachViewOnce] = useState(false);
+  const [attachBusy, setAttachBusy] = useState(false);
 
   const cols = Math.max(48, columns || 80);
   const totalRows = Math.max(14, rows || 24);
@@ -301,6 +327,23 @@ export function App({ controller }: { controller: AppController }) {
     [messages, effectiveSelectedId],
   );
   const quotedMessage = useMemo(() => (quotedId ? messages.find((m) => m.id === quotedId) ?? null : null), [messages, quotedId]);
+
+  const colorEnabled =
+    process.env.NO_COLOR === undefined &&
+    process.env.FORCE_COLOR !== '0' &&
+    process.env.TERM !== 'dumb' &&
+    process.stdout.isTTY !== false;
+
+  // Registro del mensaje cuya imagen se está previsualizando y sus bytes en caché.
+  const imageOverlayRecord = useMemo(
+    () => (overlay?.kind === 'image' ? messages.find((m) => m.id === overlay.targetId) ?? null : null),
+    [overlay, messages],
+  );
+  const previewBuffer = useMemo(() => {
+    if (!imageOverlayRecord || imageOverlayRecord.mediaState !== 'downloaded' || !imageOverlayRecord.mediaPath) return null;
+    return controller.readMedia(imageOverlayRecord.mediaPath);
+    // snapshot.version fuerza a releer si el archivo se descargó o cambió.
+  }, [controller, imageOverlayRecord?.mediaPath, imageOverlayRecord?.downloadedAt, imageOverlayRecord?.mediaState, snapshot.version]);
 
   const nameOf = (jid: string): string => {
     if (!jid) return 'Desconocido';
@@ -341,6 +384,11 @@ export function App({ controller }: { controller: AppController }) {
     setOverlay(null);
     setReactIndex(0);
     setPrompt('');
+    setAttachPath('');
+    setAttachCaption('');
+    setAttachField('path');
+    setAttachViewOnce(false);
+    setAttachBusy(false);
     setFocus(snapshot.activeChatJid ? 'conversation' : 'sidebar');
   }, [snapshot.activeChatJid]);
 
@@ -431,6 +479,53 @@ export function App({ controller }: { controller: AppController }) {
     openOverlay({ kind: 'delete', targetId: target.id });
   };
 
+  const startAttach = () => {
+    setAttachPath('');
+    setAttachCaption('');
+    setAttachField('path');
+    setAttachViewOnce(false);
+    setAttachBusy(false);
+    openOverlay({ kind: 'attach' });
+  };
+
+  const submitAttach = () => {
+    if (attachBusy) return;
+    if (!attachPath.trim()) {
+      controller.showToast('Escribe la ruta de un archivo para adjuntar.', 'error');
+      setAttachField('path');
+      return;
+    }
+    const quoted = quotedId;
+    setAttachBusy(true);
+    void controller
+      .sendAttachment({ path: attachPath, caption: attachCaption, viewOnce: attachViewOnce }, quoted)
+      .then((ok) => {
+        setAttachBusy(false);
+        if (ok) {
+          setOverlay(null);
+          setAttachPath('');
+          setAttachCaption('');
+          setAttachViewOnce(false);
+          setQuotedId(null);
+          setSelectedMessageId(null);
+        }
+      });
+  };
+
+  /** Alt+V: descarga (si hace falta) y abre el medio seleccionado. */
+  const openSelectedMedia = () => {
+    const target = selectedMessage ?? messages[messages.length - 1];
+    if (!target) return;
+    if (!target.media) {
+      controller.showToast('Este mensaje no tiene un medio descargable.', 'info');
+      return;
+    }
+    const targetId = target.id;
+    void controller.openMedia(targetId).then((result) => {
+      if (result === 'preview') setOverlay({ kind: 'image', targetId });
+    });
+  };
+
   // ---------------------------------------------------------------- teclado
 
   const handleOverlayKey = (input: string, key: Key) => {
@@ -438,6 +533,46 @@ export function App({ controller }: { controller: AppController }) {
     switch (overlay.kind) {
       case 'help': {
         setOverlay(null);
+        return;
+      }
+      case 'image': {
+        if (key.escape || key.return) {
+          setOverlay(null);
+          return;
+        }
+        if (input === 'o' || input === 'O') {
+          void controller.openMediaExternally(overlay.targetId);
+        }
+        return;
+      }
+      case 'attach': {
+        if (attachBusy) return;
+        if (key.escape) {
+          setOverlay(null);
+          return;
+        }
+        if (key.tab) {
+          setAttachField((f) => (f === 'path' ? 'caption' : 'path'));
+          return;
+        }
+        if (key.meta && input.toLowerCase() === 's') {
+          setAttachViewOnce((v) => !v);
+          return;
+        }
+        if (key.return) {
+          submitAttach();
+          return;
+        }
+        if (key.backspace || key.delete) {
+          if (attachField === 'path') setAttachPath((p) => Array.from(p).slice(0, -1).join(''));
+          else setAttachCaption((c) => Array.from(c).slice(0, -1).join(''));
+          return;
+        }
+        if (input && !key.ctrl && !key.meta && !key.return && !key.escape && !key.tab && !key.backspace && !key.delete) {
+          const clean = stripControl(input);
+          if (attachField === 'path') setAttachPath((p) => (p + clean).slice(0, 500));
+          else setAttachCaption((c) => (c + clean).slice(0, 1024));
+        }
         return;
       }
       case 'react': {
@@ -684,6 +819,8 @@ export function App({ controller }: { controller: AppController }) {
       else if (lowered === 'e') startReact();
       else if (lowered === 'x') startEdit();
       else if (lowered === 'd') startDelete();
+      else if (lowered === 'v') openSelectedMedia();
+      else if (lowered === 'a') startAttach();
       return;
     }
     if (input && !key.ctrl && !key.return && !key.escape && !key.tab && !key.backspace && !key.delete) {
@@ -740,7 +877,7 @@ export function App({ controller }: { controller: AppController }) {
   } else {
     footerLeft =
       focus === 'conversation' && activeChat
-        ? 'Enter enviar · Alt+R responder · Alt+E reaccionar · Alt+X editar · Alt+D eliminar · Tab chats'
+        ? 'Enter enviar · Alt+V ver · Alt+A adjuntar · Alt+R responder · Alt+E reaccionar · Alt+D eliminar · Tab chats'
         : '↑/↓ mover · Enter abrir · / buscar · c nuevo · ? ayuda · q salir';
   }
 
@@ -752,6 +889,89 @@ export function App({ controller }: { controller: AppController }) {
     }
     if (overlay?.kind === 'newchat') {
       return <NewChatView prompt={prompt} width={rightInnerW} height={rightInnerH} />;
+    }
+    if (overlay?.kind === 'image') {
+      const rec = imageOverlayRecord;
+      if (!rec) {
+        return (
+          <>
+            <Text bold color={theme.brand} wrap="truncate-end">
+              Vista previa
+            </Text>
+            <Text dimColor wrap="truncate-end">
+              {truncate('El medio ya no está disponible en esta conversación.', rightInnerW)}
+            </Text>
+            <Text dimColor wrap="truncate-end">
+              Esc cerrar
+            </Text>
+          </>
+        );
+      }
+      const who = rec.fromMe ? 'Tú' : nameOf(rec.senderJid);
+      const vOnce = rec.viewOnce || !!rec.media?.viewOnce;
+      const details = [rec.media?.width && rec.media?.height ? `${rec.media.width}×${rec.media.height}` : '', rec.mediaState === 'downloaded' ? 'guardada' : '']
+        .filter(Boolean)
+        .join(' · ');
+      const title = `${rec.type === 'sticker' ? 'Sticker' : 'Foto'} de ${who}${vOnce ? ' · una sola vez' : ''}${details ? ` · ${details}` : ''}`;
+      const previewMaxRows = Math.max(3, rightInnerH - 4);
+      return (
+        <>
+          <Text bold color={vOnce ? theme.warning : theme.brand} wrap="truncate-end">
+            {truncate(title, rightInnerW)}
+          </Text>
+          <Box flexDirection="column" height={previewMaxRows} overflowY="hidden" alignItems="flex-start">
+            <ImagePreview buffer={previewBuffer} maxCols={Math.max(8, Math.min(rightInnerW - 1, 84))} maxRows={previewMaxRows} useColor={colorEnabled} />
+          </Box>
+          <Text wrap="truncate-end">{rec.body ? truncate(rec.body, rightInnerW) : ' '}</Text>
+          <Text dimColor wrap="truncate-end">
+            {truncate('O abrir en el visor del sistema · Esc cerrar', rightInnerW)}
+          </Text>
+        </>
+      );
+    }
+    if (overlay?.kind === 'attach') {
+      const pathText = attachPath ? truncateStart(attachPath, Math.max(8, rightInnerW - 6), '…') : '~/ruta/al/archivo.jpg';
+      const captionText = attachCaption ? truncateStart(attachCaption, Math.max(8, rightInnerW - 6), '…') : '(sin comentario)';
+      const cursor = '█';
+      return (
+        <>
+          <Text bold color={theme.accent} wrap="truncate-end">
+            {truncate('Adjuntar archivo', rightInnerW)}
+          </Text>
+          <Text> </Text>
+          <Text bold={attachField === 'path'} color={attachField === 'path' ? theme.accent : undefined} wrap="truncate-end">
+            {truncate('Ruta del archivo (arrástralo aquí o escríbela, admite ~):', rightInnerW)}
+          </Text>
+          <Text dimColor={!attachPath} wrap="truncate-end">
+            {`> ${pathText}${attachField === 'path' && !attachBusy ? cursor : ''}`}
+          </Text>
+          <Text> </Text>
+          <Text bold={attachField === 'caption'} color={attachField === 'caption' ? theme.accent : undefined} wrap="truncate-end">
+            {truncate('Comentario (opcional):', rightInnerW)}
+          </Text>
+          <Text dimColor={!attachCaption} wrap="truncate-end">
+            {`> ${captionText}${attachField === 'caption' && !attachBusy ? cursor : ''}`}
+          </Text>
+          <Text> </Text>
+          <Text color={attachViewOnce ? theme.warning : undefined} wrap="truncate-end">
+            {truncate(`[${attachViewOnce ? 'x' : ' '}] Enviar como una sola vez (imagen, vídeo o audio) · Alt+S`, rightInnerW)}
+          </Text>
+          <Text dimColor wrap="truncate-end">
+            {truncate('Tipo detectado automáticamente: imagen, vídeo, audio (ogg/opus = nota de voz) o documento.', rightInnerW)}
+          </Text>
+          {quotedMessage ? (
+            <Text dimColor wrap="truncate-end">
+              {truncate(`Se enviará citando: ${quotedMessage.body.replace(/\s+/g, ' ') || '…'}`, rightInnerW)}
+            </Text>
+          ) : null}
+          <Text> </Text>
+          <Text color={attachBusy ? theme.accent : undefined} wrap="truncate-end">
+            {attachBusy
+              ? 'Enviando archivo…'
+              : truncate('Tab cambiar campo · Alt+S una sola vez · Enter enviar · Esc cancelar', rightInnerW)}
+          </Text>
+        </>
+      );
     }
     if (!activeChat) {
       return <WelcomeView snapshot={snapshot} width={rightInnerW} height={rightInnerH} />;
@@ -874,7 +1094,7 @@ export function App({ controller }: { controller: AppController }) {
             <Text dimColor wrap="truncate-end">
               {truncate(
                 focus === 'conversation'
-                  ? 'Enter enviar · Alt+Enter salto · Alt+R responder · Alt+E reaccionar · Esc atrás · Tab chats'
+                  ? 'Enter enviar · Alt+V ver · Alt+A adjuntar · Alt+R responder · Alt+E reaccionar · Tab chats'
                   : 'Pulsa Tab para escribir en este chat',
                 rightInnerW,
               )}

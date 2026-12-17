@@ -24,6 +24,12 @@ function rec(partial: Partial<MessageRecord>): MessageRecord {
     deleted: false,
     editedAt: null,
     raw: null,
+    viewOnce: false,
+    mediaState: 'none',
+    mediaPath: null,
+    mediaBytes: null,
+    downloadedAt: null,
+    viewOnceViewed: false,
     ...partial,
   };
 }
@@ -78,13 +84,40 @@ describe('renderMessageLines', () => {
       { width: 60, isGroup: false, nameOf, nowMs: NOW },
     );
     const bodyOf = (id: string) => lines.filter((l) => l.msgId === id).map((l) => l.text);
-    expect(bodyOf('img')).toContain('    [Foto] 800×600');
+    expect(bodyOf('img')).toContain('    [Foto · 800×600 · Alt+V para ver]');
     expect(bodyOf('img')).toContain('    mira');
-    expect(bodyOf('doc')).toContain('    [Documento] cf.pdf (2.0 KB)');
-    expect(bodyOf('voice')).toContain('    [Nota de voz] 1:15');
+    expect(bodyOf('doc')).toContain('    [Documento · cf.pdf (2.0 KB) · Alt+V para abrir]');
+    expect(bodyOf('voice')).toContain('    [Nota de voz · 1:15 · Alt+V para abrir]');
     expect(bodyOf('del')).toContain('    🚫 Mensaje eliminado');
     expect(bodyOf('del').some((t) => t.includes('👍'))).toBe(false);
     expect(bodyOf('rx')).toContain('    👍 2  ❤️');
+  });
+
+  it('etiqueta medios de una sola vez y su estado en la caché local', () => {
+    const lines = renderMessageLines(
+      [
+        rec({
+          id: 'vo',
+          type: 'image',
+          body: 'secreto',
+          media: { mimetype: 'image/jpeg', width: 1280, height: 720, viewOnce: true },
+          viewOnce: true,
+          mediaState: 'downloaded',
+        }),
+        rec({ id: 'pending', type: 'image', mediaState: 'pending', media: { width: 10, height: 10 } }),
+        rec({ id: 'missing', type: 'image', mediaState: 'missing', media: { width: 10, height: 10 } }),
+        rec({ id: 'error', type: 'video', mediaState: 'error', media: { seconds: 5 } }),
+        rec({ id: 'sticker', type: 'sticker', mediaState: 'downloaded', media: { mimetype: 'image/webp', width: 512, height: 512 } }),
+      ],
+      { width: 90, isGroup: false, nameOf, nowMs: NOW },
+    );
+    const bodyOf = (id: string) => lines.filter((l) => l.msgId === id).map((l) => l.text);
+    expect(bodyOf('vo')).toContain('    [Foto de una sola vez · 1280×720 · guardada · Alt+V para ver]');
+    expect(bodyOf('vo')).toContain('    secreto');
+    expect(bodyOf('pending')).toContain('    [Foto · 10×10 · descargando…]');
+    expect(bodyOf('missing')).toContain('    [Foto · 10×10 · ya no disponible]');
+    expect(bodyOf('error')).toContain('    [Video · 0:05 · error al descargar · Alt+V reintentar]');
+    expect(bodyOf('sticker')).toContain('    [Sticker · 512×512 · guardada · Alt+V para ver]');
   });
 
   it('separa días distintos y respeta el ancho máximo', () => {

@@ -3,6 +3,7 @@ import { proto, type WAMessage } from '@whiskeysockets/baileys';
 import {
   describeContent,
   extractInlineReaction,
+  isViewOnceContent,
   normalizeEditedContent,
   normalizeMessage,
   shouldUpgradeStatus,
@@ -175,6 +176,61 @@ describe('content', () => {
       reactorKey: expect.objectContaining({ id: 'rx' }),
     });
     expect(extractInlineReaction(raw({ key: { id: 'x', remoteJid: CHAT }, message: { conversation: 'hola' } }))).toBeNull();
+  });
+
+  it('detecta y conserva la marca de "ver una sola vez" en todas sus variantes', () => {
+    // Envoltorio viewOnceMessageV2 (foto).
+    const v2 = normalizeMessage(
+      raw({
+        key: { id: 'vo1', remoteJid: CHAT },
+        message: { viewOnceMessageV2: { message: { imageMessage: { caption: 'secreta', mimetype: 'image/jpeg' } } } } as any,
+      }),
+    )!;
+    expect(v2).toMatchObject({ type: 'image', body: 'secreta' });
+    expect(v2.media).toMatchObject({ viewOnce: true, mimetype: 'image/jpeg' });
+
+    // Envoltorio v1 (vídeo).
+    const v1 = normalizeMessage(
+      raw({ key: { id: 'vo2', remoteJid: CHAT }, message: { viewOnceMessage: { message: { videoMessage: { caption: 'clip', seconds: 4 } } } } as any }),
+    )!;
+    expect(v1).toMatchObject({ type: 'video', body: 'clip' });
+    expect(v1.media).toMatchObject({ viewOnce: true, seconds: 4 });
+
+    // Extensión v2 (nota de voz).
+    const ext = normalizeMessage(
+      raw({ key: { id: 'vo3', remoteJid: CHAT }, message: { viewOnceMessageV2Extension: { message: { audioMessage: { ptt: true, seconds: 3 } } } } as any }),
+    )!;
+    expect(ext.type).toBe('voice');
+    expect(ext.media?.viewOnce).toBe(true);
+
+    // Flag interno sin envoltorio.
+    const flagged = normalizeMessage(raw({ key: { id: 'vo4', remoteJid: CHAT }, message: { imageMessage: { caption: 'x', viewOnce: true } } }))!;
+    expect(flagged.media?.viewOnce).toBe(true);
+
+    // key.isViewOnce como respaldo.
+    const keyFlag = normalizeMessage(raw({ key: { id: 'vo5', remoteJid: CHAT, isViewOnce: true } as any, message: { imageMessage: { caption: 'x' } } }))!;
+    expect(keyFlag.media?.viewOnce).toBe(true);
+
+    // Efímero que contiene un view-once.
+    const eph = normalizeMessage(
+      raw({
+        key: { id: 'vo6', remoteJid: CHAT },
+        message: { ephemeralMessage: { message: { viewOnceMessageV2: { message: { imageMessage: { caption: 'eph' } } } } } } as any,
+      }),
+    )!;
+    expect(eph.media?.viewOnce).toBe(true);
+    expect(eph.body).toBe('eph');
+
+    // Una imagen normal no se marca.
+    const normal = normalizeMessage(raw({ key: { id: 'n1', remoteJid: CHAT }, message: { imageMessage: { caption: 'normal' } } }))!;
+    expect(normal.media?.viewOnce).toBeUndefined();
+
+    // Función directa.
+    expect(isViewOnceContent({ viewOnceMessageV2: { message: { conversation: 'x' } } } as any)).toBe(true);
+    expect(isViewOnceContent({ imageMessage: { viewOnce: true } } as any)).toBe(true);
+    expect(isViewOnceContent({ conversation: 'hola' } as any)).toBe(false);
+    expect(isViewOnceContent(null, { isViewOnce: true })).toBe(true);
+    expect(isViewOnceContent(null)).toBe(false);
   });
 
   it('describe contenido para citas', () => {

@@ -40,6 +40,7 @@ export class FakeSocket {
   };
   sent: SentItem[] = [];
   read: any[][] = [];
+  receipts: Array<{ jid: string; participant: string | undefined; ids: string[]; type: string }> = [];
   presence: Array<{ type: string; jid?: string }> = [];
   subscribed: string[] = [];
   modifications: Array<{ mod: Record<string, any>; jid: string }> = [];
@@ -55,6 +56,11 @@ export class FakeSocket {
 
   async readMessages(keys: any[]): Promise<void> {
     this.read.push(keys);
+  }
+
+  /** Acuses individuales (read, played, viewed...). */
+  async sendReceipt(jid: string, participant: string | undefined, ids: string[], type: string): Promise<void> {
+    this.receipts.push({ jid, participant, ids, type });
   }
 
   async presenceSubscribe(jid: string): Promise<void> {

@@ -52,12 +52,14 @@ function separatorLine(label: string, width: number): RenderLine {
 
 function mediaHeader(msg: MessageRecord): string {
   const m = msg.media;
-  const label = mediaLabel(msg.type);
-  const parts: string[] = [label];
+  // mediaLabel devuelve "[Foto]"; aquí las etiquetas van dentro de "[...]".
+  const label = mediaLabel(msg.type).replace(/^\[|\]$/g, '');
+  const previewable = msg.type === 'image' || msg.type === 'sticker';
+  const viewOnce = msg.viewOnce || !!m?.viewOnce;
+  const parts: string[] = [viewOnce ? `${label} de una sola vez` : label];
+
   switch (msg.type) {
     case 'image':
-      if (m?.width && m?.height) parts.push(`${m.width}×${m.height}`);
-      break;
     case 'video':
       if (m?.seconds) parts.push(formatDuration(m.seconds));
       if (m?.width && m?.height) parts.push(`${m.width}×${m.height}`);
@@ -66,14 +68,38 @@ function mediaHeader(msg: MessageRecord): string {
     case 'audio':
       if (m?.seconds) parts.push(formatDuration(m.seconds));
       break;
-    case 'document':
-      if (m?.fileName) parts.push(m.fileName);
-      if (m?.fileLength) parts.push(`(${formatBytes(m.fileLength)})`);
+    case 'sticker':
+      if (m?.width && m?.height) parts.push(`${m.width}×${m.height}`);
       break;
+    case 'document': {
+      const doc = [m?.fileName, m?.fileLength ? `(${formatBytes(m.fileLength)})` : ''].filter(Boolean).join(' ');
+      if (doc) parts.push(doc);
+      break;
+    }
     default:
       break;
   }
-  return parts.join(' ');
+
+  // Estado de la caché local y cómo abrirlo.
+  switch (msg.mediaState) {
+    case 'pending':
+      parts.push('descargando…');
+      break;
+    case 'missing':
+      parts.push('ya no disponible');
+      break;
+    case 'error':
+      parts.push('error al descargar', 'Alt+V reintentar');
+      break;
+    case 'downloaded':
+      parts.push(previewable ? 'guardada' : 'descargada', previewable ? 'Alt+V para ver' : 'Alt+V para abrir');
+      break;
+    default:
+      parts.push(previewable ? 'Alt+V para ver' : 'Alt+V para abrir');
+      break;
+  }
+
+  return `[${parts.join(' · ')}]`;
 }
 
 /**

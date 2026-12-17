@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { openDatabase, type Db } from '../src/store/db.js';
+import Database from 'better-sqlite3';
+import { migrate, openDatabase, SCHEMA_VERSION, type Db } from '../src/store/db.js';
 import { ChatRepo } from '../src/store/chats.repo.js';
 import { ContactRepo } from '../src/store/contacts.repo.js';
 import { MessageRepo } from '../src/store/messages.repo.js';
@@ -30,7 +31,18 @@ function msg(partial: Partial<NormalizedMessage> = {}): NormalizedMessage {
 }
 
 function record(partial: Partial<MessageRecord> = {}): MessageRecord {
-  return { ...msg(), reactions: {}, raw: null, ...partial };
+  return {
+    ...msg(),
+    reactions: {},
+    raw: null,
+    viewOnce: false,
+    mediaState: 'none',
+    mediaPath: null,
+    mediaBytes: null,
+    downloadedAt: null,
+    viewOnceViewed: false,
+    ...partial,
+  };
 }
 
 describe('repositorios SQLite', () => {
@@ -117,6 +129,64 @@ describe('repositorios SQLite', () => {
     expect(messages.lastByChat(OTHER)!.id).toBe('x');
   });
 
+  it('guarda el estado de medios/view-once y no lo pisa con upserts posteriores', () => {
+    messages.upsert(
+      msg({ id: 'v1', type: 'image', media: { mimetype: 'image/jpeg', width: 10, height: 10, viewOnce: true } }),
+      { raw: '{"key":{"id":"v1"}}' },
+    );
+    let stored = messages.get(CHAT, 'v1')!;
+    expect(stored).toMatchObject({ viewOnce: true, mediaState: 'none', mediaPath: null, viewOnceViewed: false });
+    expect(stored.raw).toBe('{"key":{"id":"v1"}}');
+
+    messages.setMediaDownloaded(CHAT, 'v1', { path: 'media/x/v1.jpg', bytes: 1234, downloadedAt: 500 });
+    messages.markViewOnceViewed(CHAT, 'v1');
+    expect(messages.get(CHAT, 'v1')).toMatchObject({
+      mediaState: 'downloaded',
+      mediaPath: 'media/x/v1.jpg',
+      mediaBytes: 1234,
+      downloadedAt: 500,
+      viewOnceViewed: true,
+    });
+
+    // Eco/duplicado del mismo mensaje: conserva la caché y el acuse viewed.
+    messages.upsert(msg({ id: 'v1', type: 'image', media: { mimetype: 'image/jpeg', width: 10, height: 10, viewOnce: true } }));
+    stored = messages.get(CHAT, 'v1')!;
+    expect(stored).toMatchObject({ viewOnce: true, mediaState: 'downloaded', mediaPath: 'media/x/v1.jpg', viewOnceViewed: true });
+    expect(stored.raw).toBe('{"key":{"id":"v1"}}');
+
+    messages.setMediaState(CHAT, 'v1', 'missing', { clearPath: true });
+    expect(messages.get(CHAT, 'v1')).toMatchObject({ mediaState: 'missing', mediaPath: null, mediaBytes: null });
+    messages.setMediaState(CHAT, 'v1', 'error');
+    expect(messages.get(CHAT, 'v1')!.mediaState).toBe('error');
+  });
+
+  it('migra una base de datos de la versión 0 añadiendo las columnas de medios', () => {
+    const legacy = new Database(':memory:');
+    legacy.exec(`
+      CREATE TABLE messages (
+        id TEXT NOT NULL, chat_jid TEXT NOT NULL, sender_jid TEXT NOT NULL DEFAULT '', from_me INTEGER NOT NULL DEFAULT 0,
+        type TEXT NOT NULL DEFAULT 'text', body TEXT NOT NULL DEFAULT '', timestamp INTEGER NOT NULL, status TEXT NOT NULL DEFAULT 'sent',
+        quoted_json TEXT, media_json TEXT, reactions_json TEXT NOT NULL DEFAULT '{}', deleted INTEGER NOT NULL DEFAULT 0,
+        edited_at INTEGER, raw TEXT, PRIMARY KEY (chat_jid, id)
+      );
+    `);
+    legacy.prepare("INSERT INTO messages (id, chat_jid, type, timestamp) VALUES ('old', ?, 'image', 100)").run(CHAT);
+    migrate(legacy);
+    migrate(legacy); // idempotente
+    const repo = new MessageRepo(legacy);
+    expect(repo.get(CHAT, 'old')).toMatchObject({
+      id: 'old',
+      viewOnce: false,
+      mediaState: 'none',
+      mediaPath: null,
+      mediaBytes: null,
+      downloadedAt: null,
+      viewOnceViewed: false,
+    });
+    expect((legacy.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(SCHEMA_VERSION);
+    legacy.close();
+  });
+
   it('guarda y actualiza contactos con COALESCE', () => {
     contacts.upsert({ jid: CHAT, name: 'Ana', notify: 'Anita', phone: '5491133333333', updatedAt: 1 });
     contacts.upsert({ jid: CHAT, name: null, notify: 'Ana Nueva', phone: null, updatedAt: 2 });
@@ -154,6 +224,10 @@ describe('derive', () => {
     expect(buildPreview(record({ type: 'deleted', deleted: true }), false, nameOf)).toBe('🚫 Mensaje eliminado');
     expect(buildPreview(record({ type: 'sticker', body: '' }), false, nameOf)).toBe('[Sticker]');
     expect(buildPreview(record({ body: 'linea1\nlinea2' }), false, nameOf)).toBe('linea1 linea2');
+    // Medios de una sola vez: la etiqueta lo indica.
+    expect(buildPreview(record({ type: 'image', body: 'mira', media: { viewOnce: true } }), false, nameOf)).toBe('[Foto] (una vez) mira');
+    expect(buildPreview(record({ type: 'image', body: '', media: { viewOnce: true } }), false, nameOf)).toBe('[Foto] (una vez)');
+    expect(buildPreview(record({ type: 'voice', body: '', media: { seconds: 5, viewOnce: true } }), false, nameOf)).toBe('[Nota de voz] (una vez) (0:05)');
   });
 
   it('deriva vistas, filtra por archivo/búsqueda y suma no leídos', () => {

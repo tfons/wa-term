@@ -1,10 +1,13 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { proto } from '@whiskeysockets/baileys';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { proto, type WAMessage } from '@whiskeysockets/baileys';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { AppController, type NotificationInfo } from '../src/app/controller.js';
-import { defaultConfig } from '../src/config/config.js';
+import { cloneDefaultConfig, defaultConfig, type AppConfig } from '../src/config/config.js';
 import { resolvePaths } from '../src/config/paths.js';
+import { MediaService, type MediaBytesDownloader } from '../src/media/service.js';
+import { MediaStore } from '../src/media/store.js';
 import { openDatabase, type Db } from '../src/store/db.js';
 import { WaConnection } from '../src/whatsapp/connection.js';
 import { bareJid } from '../src/whatsapp/jid.js';
@@ -20,19 +23,93 @@ interface Ctx {
   sock: FakeSocket;
   controller: AppController;
   connection: WaConnection;
+  /** Carpeta de datos temporal (contiene media/). */
+  home: string;
+  mediaStore: MediaStore;
+  mediaService: MediaService;
+  /** IDs de mensajes cuyo medio pidió descargar el controlador. */
+  downloads: string[];
+  /** Rutas absolutas abiertas con el visor del sistema. */
+  opened: string[];
 }
 
-function setup(): Ctx {
+interface SetupOptions {
+  /** Descargador de medios alternativo; por defecto devuelve 5 bytes. */
+  download?: MediaBytesDownloader;
+  /** Ajustes sobre la configuración por defecto. */
+  config?: (config: AppConfig) => void;
+}
+
+function setup(opts: SetupOptions = {}): Ctx {
   const db = openDatabase(':memory:');
   const sock = new FakeSocket();
   const connection = new WaConnection({ authDir: join(tmpdir(), 'wa-term-no-usar'), logger: silentLogger });
-  const paths = resolvePaths({ WA_TERM_HOME: join(tmpdir(), 'wa-term-test-home') });
-  const controller = new AppController({ paths, config: defaultConfig, logger: silentLogger, db, connection });
+  const home = mkdtempSync(join(tmpdir(), 'wa-term-test-'));
+  const paths = resolvePaths({ WA_TERM_HOME: home });
+  const config = cloneDefaultConfig();
+  opts.config?.(config);
+  const mediaStore = new MediaStore(home);
+  const downloads: string[] = [];
+  const downloader: MediaBytesDownloader =
+    opts.download ??
+    (async (message) => {
+      downloads.push(message.key.id ?? '');
+      return Buffer.from([1, 2, 3, 4, 5]);
+    });
+  const mediaService = new MediaService(mediaStore, { logger: silentLogger, maxDownloadMb: config.media.maxDownloadMb, downloader });
+  const opened: string[] = [];
+  const controller = new AppController({
+    paths,
+    config,
+    logger: silentLogger,
+    db,
+    connection,
+    mediaService,
+    openExternal: async (absPath) => {
+      opened.push(absPath);
+    },
+  });
   // Simula la secuencia real de eventos de conexión.
   connection.emit('socket', sock as any);
   connection.emit('phase', 'open');
   connection.emit('open', sock.user as any);
-  return { db, sock, controller, connection };
+  return { db, sock, controller, connection, home, mediaStore, mediaService, downloads, opened };
+}
+
+/** Espera a que se completen tareas asíncronas cortas (descargas, refrescos). */
+const settle = (ms = 25) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+/** Mensaje entrante con imagen (normal o "ver una sola vez"). */
+function incomingImage(
+  chatJid: string,
+  id: string,
+  opts: { viewOnce?: boolean; ts?: number; participant?: string; pushName?: string; caption?: string } = {},
+): WAMessage {
+  const imageMessage = {
+    caption: opts.caption ?? 'secreta',
+    mimetype: 'image/jpeg',
+    width: 640,
+    height: 480,
+    fileLength: 5,
+    mediaKey: Buffer.from([1, 2, 3, 4]).toString('base64'),
+    directPath: '/v/t62/abc',
+  };
+  const message = opts.viewOnce ? { viewOnceMessageV2: { message: { imageMessage } } } : { imageMessage };
+  return {
+    key: { id, remoteJid: chatJid, fromMe: false, ...(opts.participant ? { participant: opts.participant } : {}) },
+    message,
+    messageTimestamp: opts.ts ?? Math.floor(Date.now() / 1000),
+    pushName: opts.pushName,
+  } as unknown as WAMessage;
+}
+
+/** Mensaje entrante con nota de voz. */
+function incomingVoice(chatJid: string, id: string, ts = Math.floor(Date.now() / 1000)): WAMessage {
+  return {
+    key: { id, remoteJid: chatJid, fromMe: false },
+    message: { audioMessage: { ptt: true, seconds: 7, mimetype: 'audio/ogg; codecs=opus', fileLength: 5 } },
+    messageTimestamp: ts,
+  } as unknown as WAMessage;
 }
 
 let ctx: Ctx;
@@ -48,6 +125,7 @@ afterEach(async () => {
   } catch {
     /* ya cerrada por shutdown */
   }
+  rmSync(ctx.home, { recursive: true, force: true });
 });
 
 describe('AppController · recepción y chats', () => {
@@ -391,6 +469,343 @@ describe('AppController · envío y acciones', () => {
     sock.emit('messages.upsert', { messages: [incomingText(`${ANA.split('@')[0]}:9@s.whatsapp.net`, 'con dispositivo', { id: 'd1', ts: 1_700_000_100 })], type: 'notify' });
     expect(controller.getSnapshot().chats[0]!.jid).toBe(ANA);
     expect(bareJid(`${ANA.split('@')[0]}:9@s.whatsapp.net`)).toBe(ANA);
+  });
+});
+
+describe('AppController · medios y "ver una sola vez"', () => {
+  /** Reemplaza el contexto actual por uno nuevo con opciones concretas. */
+  async function useSetup(opts: SetupOptions = {}): Promise<void> {
+    await ctx.controller.shutdown();
+    try {
+      ctx.db.close();
+    } catch {
+      /* ya cerrada */
+    }
+    rmSync(ctx.home, { recursive: true, force: true });
+    ctx = setup(opts);
+  }
+
+  it('auto-descarga las imágenes recibidas y openMedia devuelve la vista previa sin acuses', async () => {
+    const { controller, sock, downloads, opened, home, mediaStore } = ctx;
+    sock.emit('messages.upsert', { messages: [incomingImage(ANA, 'img1', { ts: 1_700_000_100 })], type: 'notify' });
+    await settle();
+
+    let snap = controller.getSnapshot();
+    expect(snap.chats[0]).toMatchObject({ jid: ANA, lastPreviewText: '[Foto] secreta' });
+    controller.openChat(ANA);
+    snap = controller.getSnapshot();
+    const msg = snap.messages[0]!;
+    expect(msg).toMatchObject({ id: 'img1', type: 'image', viewOnce: false, mediaState: 'downloaded', body: 'secreta' });
+    expect(msg.mediaPath).toBe(`media/${ANA}/img1.jpg`);
+    expect(msg.media).toMatchObject({ mimetype: 'image/jpeg', width: 640, height: 480 });
+    expect(downloads).toEqual(['img1']);
+    expect(existsSync(join(home, msg.mediaPath!))).toBe(true);
+    expect(mediaStore.read(msg.mediaPath!)).toEqual(Buffer.from([1, 2, 3, 4, 5]));
+    // Imagen normal: el acuse de leído se envía al abrir el chat.
+    expect(sock.read).toEqual([[{ remoteJid: ANA, fromMe: false, id: 'img1' }]]);
+
+    // Vista previa: no vuelve a descargar ni envía acuses raros.
+    expect(await controller.openMedia('img1')).toBe('preview');
+    expect(downloads).toEqual(['img1']);
+    expect(sock.receipts).toEqual([]);
+    expect(opened).toEqual([]);
+
+    // Abrir en el visor del sistema.
+    expect(await controller.openMediaExternally('img1')).toBe(true);
+    expect(opened).toEqual([join(home, msg.mediaPath!)]);
+    expect(downloads).toEqual(['img1']);
+  });
+
+  it('con autoDownloadImages=false no descarga imágenes normales hasta que se abren', async () => {
+    await useSetup({ config: (c) => (c.media.autoDownloadImages = false) });
+    const { controller, sock, downloads } = ctx;
+    sock.emit('messages.upsert', {
+      messages: [incomingImage(ANA, 'img1', { ts: 1_700_000_100 })],
+      type: 'notify',
+    });
+    await settle();
+    expect(downloads).toEqual([]);
+    controller.openChat(ANA);
+    expect(controller.getSnapshot().messages[0]).toMatchObject({ mediaState: 'none', viewOnce: false });
+    expect(controller.getSnapshot().activeChat?.lastPreviewText).toBe('[Foto] secreta');
+
+    expect(await controller.openMedia('img1')).toBe('preview');
+    expect(downloads).toEqual(['img1']);
+    expect(controller.getSnapshot().messages[0]).toMatchObject({ mediaState: 'downloaded', mediaPath: `media/${ANA}/img1.jpg` });
+  });
+
+  it('foto de una sola vez: se guarda al recibir, se marca vista una vez y se puede ver siempre', async () => {
+    const { controller, sock, downloads, opened, home } = ctx;
+    sock.emit('messages.upsert', {
+      messages: [
+        incomingText(ANA, 'mira esto', { id: 'txt1', ts: 1_700_000_100 }),
+        incomingImage(ANA, 'vo1', { viewOnce: true, ts: 1_700_000_200 }),
+      ],
+      type: 'notify',
+    });
+    await settle();
+
+    // Auto-descarga al recibir (downloadOnArrival) y preview con la marca.
+    expect(downloads).toEqual(['vo1']);
+    let snap = controller.getSnapshot();
+    expect(snap.chats[0]!.lastPreviewText).toBe('[Foto] (una vez) secreta');
+    expect(snap.chats[0]!.unread).toBe(2);
+
+    // Abrir el chat marca leído el texto, pero NO la foto de una sola vez.
+    controller.openChat(ANA);
+    snap = controller.getSnapshot();
+    expect(sock.read).toEqual([[{ remoteJid: ANA, fromMe: false, id: 'txt1' }]]);
+    const vo = snap.messages.find((m) => m.id === 'vo1')!;
+    expect(vo).toMatchObject({
+      type: 'image',
+      viewOnce: true,
+      body: 'secreta',
+      mediaState: 'downloaded',
+      mediaPath: `media/${ANA}/vo1.jpg`,
+      viewOnceViewed: false,
+    });
+    expect(vo.media?.viewOnce).toBe(true);
+    expect(sock.receipts).toEqual([]);
+
+    // Primera apertura: preview + acuse "viewed" (una sola vez, tras guardar la copia).
+    expect(await controller.openMedia('vo1')).toBe('preview');
+    expect(sock.receipts).toEqual([{ jid: ANA, participant: undefined, ids: ['vo1'], type: 'viewed' }]);
+    expect(controller.getSnapshot().messages.find((m) => m.id === 'vo1')).toMatchObject({ viewOnceViewed: true, mediaState: 'downloaded' });
+    expect(downloads).toEqual(['vo1']);
+    expect(existsSync(join(home, `media/${ANA}/vo1.jpg`))).toBe(true);
+
+    // Segunda y tercera apertura: desde la caché, sin descargar ni reenviar acuse.
+    expect(await controller.openMedia('vo1')).toBe('preview');
+    expect(await controller.openMedia('vo1')).toBe('preview');
+    expect(sock.receipts).toHaveLength(1);
+    expect(downloads).toEqual(['vo1']);
+    expect(opened).toEqual([]);
+
+    // Abrir en el visor del sistema tampoco reenvía el acuse.
+    expect(await controller.openMediaExternally('vo1')).toBe(true);
+    expect(opened).toEqual([join(home, `media/${ANA}/vo1.jpg`)]);
+    expect(sock.receipts).toHaveLength(1);
+  });
+
+  it('con downloadOnArrival=false la foto view-once se descarga al abrirla, justo antes del acuse', async () => {
+    await useSetup({ config: (c) => (c.media.viewOnce.downloadOnArrival = false) });
+    const { controller, sock, downloads } = ctx;
+    sock.emit('messages.upsert', { messages: [incomingImage(ANA, 'vo1', { viewOnce: true, ts: 1_700_000_200 })], type: 'notify' });
+    await settle();
+    expect(downloads).toEqual([]);
+    controller.openChat(ANA);
+    expect(controller.getSnapshot().messages[0]).toMatchObject({ mediaState: 'none', viewOnce: true, viewOnceViewed: false });
+    expect(sock.read).toEqual([]);
+
+    expect(await controller.openMedia('vo1')).toBe('preview');
+    expect(downloads).toEqual(['vo1']);
+    expect(sock.receipts).toHaveLength(1);
+    expect(controller.getSnapshot().messages[0]).toMatchObject({ mediaState: 'downloaded', viewOnceViewed: true });
+  });
+
+  it('con viewOnce.markViewed=false no se envía el acuse viewed pero la copia local se conserva', async () => {
+    await useSetup({ config: (c) => (c.media.viewOnce.markViewed = false) });
+    const { controller, sock, downloads } = ctx;
+    sock.emit('messages.upsert', { messages: [incomingImage(ANA, 'vo1', { viewOnce: true })], type: 'notify' });
+    await settle();
+    controller.openChat(ANA);
+    expect(await controller.openMedia('vo1')).toBe('preview');
+    expect(sock.receipts).toEqual([]);
+    expect(controller.getSnapshot().messages[0]).toMatchObject({ viewOnceViewed: true, mediaState: 'downloaded' });
+    expect(await controller.openMedia('vo1')).toBe('preview');
+    expect(sock.receipts).toEqual([]);
+    expect(downloads).toEqual(['vo1']);
+  });
+
+  it('si el medio ya no está disponible no envía acuse viewed y lo indica', async () => {
+    await useSetup({
+      download: async () => {
+        throw Object.assign(new Error('media gone'), { output: { statusCode: 410 } });
+      },
+    });
+    const { controller, sock } = ctx;
+    sock.emit('messages.upsert', { messages: [incomingImage(ANA, 'vo2', { viewOnce: true })], type: 'notify' });
+    await settle();
+    controller.openChat(ANA);
+    expect(controller.getSnapshot().messages[0]).toMatchObject({ mediaState: 'missing', mediaPath: null, viewOnceViewed: false });
+    expect(await controller.openMedia('vo2')).toBe('none');
+    expect(sock.receipts).toEqual([]);
+    expect(controller.getSnapshot().toast).toMatchObject({ kind: 'error' });
+    expect(controller.getSnapshot().toast!.text).toContain('ya no está disponible');
+    expect(controller.getSnapshot().messages[0]!.viewOnceViewed).toBe(false);
+  });
+
+  it('en grupos el acuse viewed incluye al participante remitente', async () => {
+    const { controller, sock } = ctx;
+    sock.emit('messages.upsert', {
+      messages: [incomingImage(GROUP, 'gvo', { viewOnce: true, participant: BETO, pushName: 'Beto' })],
+      type: 'notify',
+    });
+    await settle();
+    controller.openChat(GROUP);
+    expect(sock.read).toEqual([]);
+    expect(await controller.openMedia('gvo')).toBe('preview');
+    expect(sock.receipts).toEqual([{ jid: GROUP, participant: BETO, ids: ['gvo'], type: 'viewed' }]);
+  });
+
+  it('las notas de voz se descargan al abrirlas y se abren con el visor del sistema', async () => {
+    const { controller, sock, downloads, opened, home } = ctx;
+    sock.emit('messages.upsert', { messages: [incomingVoice(ANA, 'v1', 1_700_000_300)], type: 'notify' });
+    await settle();
+    expect(downloads).toEqual([]); // audio no se auto-descarga
+    controller.openChat(ANA);
+    expect(controller.getSnapshot().messages[0]).toMatchObject({ type: 'voice', mediaState: 'none' });
+    expect(controller.getSnapshot().activeChat?.lastPreviewText).toBe('[Nota de voz] (0:07)');
+
+    expect(await controller.openMedia('v1')).toBe('external');
+    expect(downloads).toEqual(['v1']);
+    expect(opened).toEqual([join(home, `media/${ANA}/v1.ogg`)]);
+    expect(controller.getSnapshot().messages[0]).toMatchObject({ mediaState: 'downloaded', mediaPath: `media/${ANA}/v1.ogg` });
+    expect(sock.receipts).toEqual([]);
+  });
+
+  it('la foto de una sola vez sigue disponible tras reiniciar la app', async () => {
+    const { controller, sock, downloads, mediaService, home, db } = ctx;
+    sock.emit('messages.upsert', { messages: [incomingImage(ANA, 'vo1', { viewOnce: true })], type: 'notify' });
+    await settle();
+    controller.openChat(ANA);
+    expect(await controller.openMedia('vo1')).toBe('preview');
+    expect(sock.receipts).toHaveLength(1);
+
+    // "Reinicio": nuevo controlador con el mismo SQLite y la misma caché en disco.
+    const sock2 = new FakeSocket();
+    const connection2 = new WaConnection({ authDir: join(tmpdir(), 'wa-term-no-usar-2'), logger: silentLogger });
+    const opened2: string[] = [];
+    const controller2 = new AppController({
+      paths: resolvePaths({ WA_TERM_HOME: home }),
+      config: cloneDefaultConfig(),
+      logger: silentLogger,
+      db,
+      connection: connection2,
+      mediaService,
+      openExternal: async (p) => {
+        opened2.push(p);
+      },
+    });
+    connection2.emit('socket', sock2 as any);
+    connection2.emit('phase', 'open');
+    connection2.emit('open', sock2.user as any);
+
+    controller2.openChat(ANA);
+    expect(controller2.getSnapshot().messages[0]).toMatchObject({
+      id: 'vo1',
+      viewOnce: true,
+      viewOnceViewed: true,
+      mediaState: 'downloaded',
+      mediaPath: `media/${ANA}/vo1.jpg`,
+    });
+    expect(await controller2.openMedia('vo1')).toBe('preview');
+    expect(downloads).toEqual(['vo1']); // no se vuelve a descargar
+    expect(sock2.receipts).toEqual([]); // no se reenvía el acuse
+    expect(sock2.read).toEqual([]); // y sigue sin marcarse leído en bloque
+
+    expect(await controller2.openMediaExternally('vo1')).toBe(true);
+    expect(opened2).toEqual([join(home, `media/${ANA}/vo1.jpg`)]);
+    await controller2.shutdown();
+  });
+
+  it('envía fotos, documentos y notas de voz, guarda copia local y soporta "una sola vez"', async () => {
+    const { controller, sock, home } = ctx;
+    const inbox = join(home, 'inbox');
+    const photo = join(inbox, 'photo.jpg');
+    const doc = join(inbox, 'factura.pdf');
+    const voice = join(inbox, 'nota.ogg');
+    mkdirSync(inbox, { recursive: true });
+    writeFileSync(photo, Buffer.from([0xff, 0xd8, 1, 2, 3]));
+    writeFileSync(doc, Buffer.from('%PDF-1.4 fake'));
+    writeFileSync(voice, Buffer.from('OggS fake'));
+
+    controller.openChat(ANA);
+
+    // Foto como "una sola vez".
+    expect(await controller.sendAttachment({ path: photo, caption: 'mi foto', viewOnce: true })).toBe(true);
+    const photoSent = sock.sent.at(-1)!;
+    expect(photoSent.jid).toBe(ANA);
+    expect(photoSent.content).toMatchObject({ mimetype: 'image/jpeg', caption: 'mi foto', viewOnce: true });
+    expect(Buffer.isBuffer(photoSent.content.image)).toBe(true);
+    let snap = controller.getSnapshot();
+    const photoMsg = snap.messages.at(-1)!;
+    expect(photoMsg).toMatchObject({ fromMe: true, type: 'image', body: 'mi foto', viewOnce: true, mediaState: 'downloaded' });
+    expect(photoMsg.media).toMatchObject({ mimetype: 'image/jpeg', viewOnce: true, fileLength: 5 });
+    expect(photoMsg.mediaPath).toBe(`media/${ANA}/${photoMsg.id}.jpg`);
+    expect(existsSync(join(home, photoMsg.mediaPath!))).toBe(true);
+    expect(snap.activeChat?.lastPreviewText).toBe('Tú: [Foto] (una vez) mi foto');
+    expect(snap.toast).toMatchObject({ kind: 'success' });
+    expect(snap.toast!.text).toContain('Foto enviada (una sola vez)');
+    // La foto propia se puede volver a ver desde la caché sin acuse viewed.
+    expect(await controller.openMedia(photoMsg.id)).toBe('preview');
+    expect(controller.getSnapshot().messages.at(-1)).toMatchObject({ viewOnceViewed: true });
+    expect(sock.receipts).toEqual([]);
+
+    // Documento citando la foto (viewOnce no aplica a documentos).
+    expect(await controller.sendAttachment({ path: doc, caption: 'factura', viewOnce: true }, photoMsg.id)).toBe(true);
+    const docSent = sock.sent.at(-1)!;
+    expect(docSent.content).toMatchObject({ mimetype: 'application/pdf', fileName: 'factura.pdf', caption: 'factura' });
+    expect(docSent.content.viewOnce).toBeUndefined();
+    expect(docSent.options?.quoted.key).toMatchObject({ id: photoMsg.id, remoteJid: ANA });
+    snap = controller.getSnapshot();
+    const docMsg = snap.messages.at(-1)!;
+    expect(docMsg).toMatchObject({ fromMe: true, type: 'document', body: 'factura', viewOnce: false, mediaState: 'downloaded' });
+    expect(docMsg.media).toMatchObject({ fileName: 'factura.pdf', mimetype: 'application/pdf' });
+    expect(docMsg.mediaPath).toBe(`media/${ANA}/${docMsg.id}.pdf`);
+    expect(docMsg.quoted).toMatchObject({ id: photoMsg.id, body: 'mi foto' });
+
+    // Nota de voz (ogg → ptt).
+    expect(await controller.sendAttachment({ path: voice })).toBe(true);
+    expect(sock.sent.at(-1)!.content).toMatchObject({ mimetype: 'audio/ogg', ptt: true });
+    snap = controller.getSnapshot();
+    const voiceMsg = snap.messages.at(-1)!;
+    expect(voiceMsg).toMatchObject({ fromMe: true, type: 'voice', body: '', viewOnce: false, mediaState: 'downloaded' });
+    expect(voiceMsg.mediaPath).toBe(`media/${ANA}/${voiceMsg.id}.ogg`);
+
+    // Errores de validación.
+    expect(await controller.sendAttachment({ path: join(inbox, 'no-existe.jpg') })).toBe(false);
+    expect(controller.getSnapshot().toast!.text).toContain('No se encontró');
+    expect(await controller.sendAttachment({ path: '   ' })).toBe(false);
+    expect(controller.getSnapshot().toast!.text).toContain('Escribe la ruta');
+
+    // Error de subida.
+    sock.sendImpl = () => {
+      throw new Error('upload failed');
+    };
+    expect(await controller.sendAttachment({ path: photo })).toBe(false);
+    expect(controller.getSnapshot().toast!.text).toContain('upload failed');
+    sock.sendImpl = null;
+
+    // Eliminar un mensaje propio con medios revoca en WhatsApp y borra la copia local.
+    expect(await controller.deleteMessage(photoMsg.id)).toBe(true);
+    expect(sock.sent.at(-1)!.content.delete).toMatchObject({ id: photoMsg.id, remoteJid: ANA, fromMe: true });
+    expect(existsSync(join(home, photoMsg.mediaPath!))).toBe(false);
+    expect(controller.getSnapshot().messages.find((m) => m.id === photoMsg.id)).toMatchObject({ deleted: true, mediaState: 'none', mediaPath: null });
+  });
+
+  it('rechaza archivos que superan el límite de envío', async () => {
+    await useSetup({ config: (c) => (c.media.maxUploadMb = 1) });
+    const { controller, home, sock } = ctx;
+    const big = join(home, 'grande.bin');
+    writeFileSync(big, Buffer.alloc(1024 * 1024 + 1, 1));
+    controller.openChat(ANA);
+    expect(await controller.sendAttachment({ path: big })).toBe(false);
+    expect(controller.getSnapshot().toast).toMatchObject({ kind: 'error' });
+    expect(controller.getSnapshot().toast!.text).toContain('límite de envío (1 MB)');
+    expect(sock.sent).toEqual([]);
+  });
+
+  it('ocultar localmente un mensaje ajeno con medios borra también su archivo', async () => {
+    const { controller, sock, home } = ctx;
+    sock.emit('messages.upsert', { messages: [incomingImage(ANA, 'img1', { ts: 1_700_000_100 })], type: 'notify' });
+    await settle();
+    controller.openChat(ANA);
+    const msg = controller.getSnapshot().messages[0]!;
+    expect(existsSync(join(home, msg.mediaPath!))).toBe(true);
+    expect(await controller.deleteMessage('img1')).toBe(true);
+    expect(existsSync(join(home, msg.mediaPath!))).toBe(false);
+    expect(controller.getSnapshot().messages).toHaveLength(0);
   });
 });
 

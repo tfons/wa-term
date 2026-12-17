@@ -1,4 +1,4 @@
-export const APP_VERSION = '0.1.0';
+export const APP_VERSION = '0.2.0';
 
 export interface CliOptions {
   help: boolean;
@@ -9,6 +9,8 @@ export interface CliOptions {
   reset: boolean;
   /** Cierra la sesión en WhatsApp y borra las credenciales locales. */
   logout: boolean;
+  /** Borra los medios descargados en la caché local y sale. */
+  cleanMedia: boolean;
   /** Carpeta de datos alternativa (equivale a WA_TERM_HOME). */
   home: string | null;
   error: string | null;
@@ -21,6 +23,7 @@ export function parseCliArgs(argv: string[]): CliOptions {
     pair: null,
     reset: false,
     logout: false,
+    cleanMedia: false,
     home: null,
     error: null,
   };
@@ -45,6 +48,9 @@ export function parseCliArgs(argv: string[]): CliOptions {
         break;
       case '--logout':
         opts.logout = true;
+        break;
+      case '--clean-media':
+        opts.cleanMedia = true;
         break;
       case '--pair': {
         const next = argv[i + 1];
@@ -87,6 +93,7 @@ Opciones:
                       El número va con código de país y solo dígitos: --pair 5491123456789
   --logout            Cierra la sesión en WhatsApp y borra las credenciales locales.
   --reset             Borra las credenciales locales (para empezar de cero).
+  --clean-media       Borra las fotos, audios y documentos descargados en la caché local.
   --home <carpeta>    Usa otra carpeta de datos (por defecto ~/.wa-term).
   -h, --help          Muestra esta ayuda.
   -v, --version       Muestra la versión.
@@ -94,6 +101,7 @@ Opciones:
 Datos:
   Credenciales de sesión:  <home>/auth        (equivale a tu "session token"; no las compartas)
   Caché de chats/mensajes: <home>/cache.db
+  Medios descargados:      <home>/media       (incluye fotos de "una sola vez": protégelo)
   Logs técnicos:           <home>/logs/wa-term.log
 
 Variables de entorno:
@@ -104,6 +112,7 @@ Primer uso:
   1. Ejecuta "wa-term" y escanea el QR (o usa --pair).
   2. La sesión queda guardada: los siguientes arranques reconectan solos.
   3. Dentro de la app, pulsa "?" para ver todos los atajos.
+  4. Alt+V ve el medio seleccionado; Alt+A adjunta archivos.
 
 Aviso: proyecto no oficial basado en Baileys. WhatsApp puede bloquear números
 usados con clientes no oficiales; prueba con un número secundario.

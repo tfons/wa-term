@@ -11,9 +11,15 @@ import {
   type proto,
 } from '@whiskeysockets/baileys';
 import { EventEmitter } from 'node:events';
+import { readFileSync, statSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { basename, isAbsolute, resolve } from 'node:path';
+import open from 'open';
 import type { Logger } from 'pino';
 import { loadConfig, type AppConfig } from '../config/config.js';
 import { resolvePaths, type AppPaths } from '../config/paths.js';
+import { MediaDownloadError, MediaService } from '../media/service.js';
+import { cleanUserPath, MediaStore, mimeForFile } from '../media/store.js';
 import { openDatabase, type Db } from '../store/db.js';
 import { ChatRepo } from '../store/chats.repo.js';
 import { ContactRepo } from '../store/contacts.repo.js';
@@ -27,6 +33,8 @@ import {
   normalizeMessage,
   statusFromCode,
   toNumber,
+  type MediaInfo,
+  type MessageType,
   type NormalizedMessage,
 } from '../whatsapp/content.js';
 import { WaConnection, type ConnectionPhase } from '../whatsapp/connection.js';
@@ -91,7 +99,31 @@ export interface ControllerDeps {
   logger: Logger;
   db?: Db;
   connection?: WaConnection;
+  /** Servicio de medios alternativo (tests). */
+  mediaService?: MediaService;
+  /** Abre un archivo con el visor del sistema (tests). */
+  openExternal?: (absPath: string) => Promise<void>;
 }
+
+/** Resultado de intentar abrir el medio de un mensaje. */
+export type OpenMediaResult = 'preview' | 'external' | 'none';
+
+export interface AttachmentInput {
+  /** Ruta del archivo (admite ~, comillas y rutas arrastradas). */
+  path: string;
+  caption?: string;
+  /** Enviar como "ver una sola vez" (solo imagen, vídeo o audio). */
+  viewOnce?: boolean;
+}
+
+type AttachmentKind = 'image' | 'video' | 'audio' | 'document';
+
+const ATTACHMENT_LABELS: Record<AttachmentKind, string> = {
+  image: 'Foto',
+  video: 'Vídeo',
+  audio: 'Audio',
+  document: 'Documento',
+};
 
 function errorMessage(err: unknown): string {
   if (err instanceof Error) return err.message;
@@ -112,6 +144,19 @@ function quotedBodyFor(target: MessageRecord): string {
   return target.body || mediaLabel(target.type) || '…';
 }
 
+/** Clasifica un archivo saliente según su mimetype (y nombre como respaldo). */
+function attachmentKindFor(mime: string, fileName: string): AttachmentKind {
+  const m = mime.toLowerCase();
+  if (m.startsWith('image/') && m !== 'image/svg+xml') return 'image';
+  if (m.startsWith('video/')) return 'video';
+  if (m.startsWith('audio/')) return 'audio';
+  const ext = fileName.toLowerCase().split('.').pop() ?? '';
+  if (['jpg', 'jpeg', 'png', 'webp', 'gif'].includes(ext)) return 'image';
+  if (['mp4', '3gp', 'mov', 'webm', 'mkv'].includes(ext)) return 'video';
+  if (['mp3', 'ogg', 'opus', 'oga', 'm4a', 'aac', 'wav', 'flac'].includes(ext)) return 'audio';
+  return 'document';
+}
+
 export class AppController extends EventEmitter<{ notify: [NotificationInfo]; change: [] }> {
   readonly paths: AppPaths;
   readonly config: AppConfig;
@@ -123,6 +168,9 @@ export class AppController extends EventEmitter<{ notify: [NotificationInfo]; ch
   private readonly contacts: ContactRepo;
   private readonly connection: WaConnection;
   private readonly ownsConnection: boolean;
+  private readonly mediaStore: MediaStore;
+  private readonly media: MediaService;
+  private readonly openExternal: (absPath: string) => Promise<void>;
 
   private readonly presenceMap = new Map<string, ChatPresence>();
   private readonly groupNameRequests = new Set<string>();
@@ -163,6 +211,15 @@ export class AppController extends EventEmitter<{ notify: [NotificationInfo]; ch
         onAuthCleared: () => this.onAuthCleared(),
       });
     this.ownsConnection = !deps.connection;
+
+    this.mediaStore = deps.mediaService?.store ?? new MediaStore(deps.paths.home);
+    this.media =
+      deps.mediaService ??
+      new MediaService(this.mediaStore, {
+        logger: deps.logger,
+        maxDownloadMb: this.config.media.maxDownloadMb,
+      });
+    this.openExternal = deps.openExternal ?? (async (absPath: string) => void (await open(absPath)));
 
     this.wireConnection();
     this.snapshot = this.buildSnapshot();
@@ -591,6 +648,10 @@ export class AppController extends EventEmitter<{ notify: [NotificationInfo]; ch
       this.messages.upsert(msg, { raw: msg.media ? safeStringify(raw) : null });
       touched.add(msg.chatJid);
 
+      // Descarga temprana de imágenes/stickers y de los medios "ver una sola vez"
+      // (antes de que otro dispositivo los consuma). El historial no se descarga solo.
+      if (live && msg.media && !msg.deleted) this.maybeAutoDownload(msg.chatJid, msg.id);
+
       if (!live) continue;
 
       if (!msg.fromMe) {
@@ -601,7 +662,17 @@ export class AppController extends EventEmitter<{ notify: [NotificationInfo]; ch
           this.chats.addUnread(msg.chatJid, 1);
           if (!msg.deleted) {
             const chat = this.chats.get(msg.chatJid);
-            const viewMessage: MessageRecord = { ...msg, reactions: {}, raw: null };
+            const viewMessage: MessageRecord = {
+              ...msg,
+              reactions: {},
+              raw: null,
+              viewOnce: !!msg.media?.viewOnce,
+              mediaState: 'none',
+              mediaPath: null,
+              mediaBytes: null,
+              downloadedAt: null,
+              viewOnceViewed: false,
+            };
             const preview = buildPreview(viewMessage, isGroupJid(msg.chatJid), (jid) => this.nameOf(jid));
             pendingNotification = {
               chatJid: msg.chatJid,
@@ -696,6 +767,9 @@ export class AppController extends EventEmitter<{ notify: [NotificationInfo]; ch
     if ('all' in ev && ev.all) {
       const jid = bareJid(ev.jid);
       if (!jid) return;
+      for (const msg of this.messages.listByChat(jid, 10_000)) {
+        if (msg.mediaPath) this.mediaStore.remove(msg.mediaPath);
+      }
       this.messages.deleteByChat(jid);
       this.chats.setLastMessage(jid, null, '', '');
       this.refresh();
@@ -705,6 +779,8 @@ export class AppController extends EventEmitter<{ notify: [NotificationInfo]; ch
     for (const key of keys) {
       const jid = bareJid(key.remoteJid ?? '');
       if (!key.id || !jid) continue;
+      const existing = this.messages.get(jid, key.id);
+      if (existing?.mediaPath) this.mediaStore.remove(existing.mediaPath);
       this.messages.delete(jid, key.id);
       touched.add(jid);
     }
@@ -790,9 +866,11 @@ export class AppController extends EventEmitter<{ notify: [NotificationInfo]; ch
     const sock = this.socket;
     if (sock && this.phase === 'open') {
       sock.presenceSubscribe(bare).catch((err) => this.logger.debug({ err }, 'presenceSubscribe falló'));
+      // Los mensajes "ver una sola vez" no se marcan como leídos en bloque:
+      // su acuse (read/viewed) se envía solo cuando el usuario abre el medio.
       const incoming = this.messages
         .listByChat(bare, 60)
-        .filter((m) => !m.fromMe && !m.deleted)
+        .filter((m) => !m.fromMe && !m.deleted && !m.viewOnce)
         .slice(-25);
       if (incoming.length > 0) {
         sock
@@ -833,6 +911,310 @@ export class AppController extends EventEmitter<{ notify: [NotificationInfo]; ch
     const keys = msgs.filter((m) => !m.fromMe).map((m) => ({ remoteJid: chatJid, fromMe: false, id: m.id, ...(isGroupJid(chatJid) ? { participant: m.senderJid } : {}) }));
     if (keys.length === 0) return;
     sock.readMessages(keys).catch((err) => this.logger.debug({ err }, 'readMessages falló'));
+  }
+
+  // ---------------------------------------------------------------- medios
+
+  /**
+   * Decide si un mensaje recién recibido se descarga solo:
+   * imágenes/stickers según `media.autoDownloadImages`, y medios "ver una sola
+   * vez" según `media.viewOnce.downloadOnArrival` (para atraparlos antes de que
+   * el teléfono los consuma). El historial sincronizado no se auto-descarga.
+   */
+  private maybeAutoDownload(chatJid: string, id: string): void {
+    const rec = this.messages.get(chatJid, id);
+    if (!rec || !rec.raw || !rec.media || rec.deleted) return;
+    if (rec.mediaState === 'downloaded' && this.mediaStore.exists(rec.mediaPath)) return;
+    if (rec.mediaState === 'pending') return;
+    const isVisual = rec.type === 'image' || rec.type === 'sticker';
+    // Los medios "ver una sola vez" se rigen por su propio ajuste; el resto de
+    // imágenes/stickers por autoDownloadImages.
+    const auto = rec.viewOnce ? this.config.media.viewOnce.downloadOnArrival : isVisual && this.config.media.autoDownloadImages;
+    if (!auto) return;
+    void this.downloadMedia(chatJid, id, { silent: true }).catch((err) => this.logger.debug({ err }, 'Auto-descarga falló'));
+  }
+
+  /**
+   * Descarga el medio de un mensaje a la caché local (o reutiliza el archivo
+   * existente). Actualiza `media_state` en SQLite y devuelve el registro final.
+   */
+  private async downloadMedia(chatJid: string, id: string, opts: { silent?: boolean } = {}): Promise<MessageRecord | null> {
+    const rec = this.messages.get(chatJid, id);
+    if (!rec || !rec.media || rec.deleted) {
+      if (!opts.silent) this.showToast('Este mensaje no tiene un medio descargable.', 'info');
+      return null;
+    }
+    if (rec.mediaState === 'downloaded' && this.mediaStore.exists(rec.mediaPath)) return rec;
+    if (!rec.raw) {
+      if (!opts.silent) this.showToast('No se conserva el mensaje original para descargar este medio.', 'error');
+      return null;
+    }
+    if (rec.mediaState !== 'pending') {
+      this.messages.setMediaState(chatJid, id, 'pending');
+      this.refresh();
+    }
+
+    try {
+      const result = await this.media.download({
+        chatJid,
+        messageId: id,
+        rawJson: rec.raw,
+        media: rec.media,
+        type: rec.type,
+        sock: this.socket,
+      });
+      this.messages.setMediaDownloaded(chatJid, id, { path: result.path, bytes: result.bytes });
+      const updated = this.messages.get(chatJid, id);
+      this.refresh();
+      return updated;
+    } catch (err) {
+      const code = err instanceof MediaDownloadError ? err.code : 'error';
+      const message = err instanceof Error ? err.message : 'No se pudo descargar el medio.';
+      if (this.messages.get(chatJid, id)) {
+        this.messages.setMediaState(chatJid, id, code === 'missing' ? 'missing' : 'error', { clearPath: true });
+      }
+      this.refresh();
+      if (!opts.silent) this.showToast(message, 'error');
+      return null;
+    }
+  }
+
+  /** Envía el acuse `viewed` de un mensaje "ver una sola vez". */
+  private async sendViewedReceipt(chatJid: string, rec: MessageRecord): Promise<boolean> {
+    const sock = this.socket;
+    if (!sock || this.phase !== 'open') return false;
+    try {
+      const participant = isGroupJid(chatJid) ? rec.senderJid : undefined;
+      // Baileys tipa los tipos de recibo conocidos; "viewed" es válido en el protocolo.
+      const sendReceipt = sock.sendReceipt.bind(sock) as (jid: string, participant: string | undefined, ids: string[], type: string) => Promise<void>;
+      await sendReceipt(chatJid, participant, [rec.id], 'viewed');
+      return true;
+    } catch (err) {
+      this.logger.debug({ err, chatJid, id: rec.id }, 'No se pudo enviar el acuse viewed');
+      return false;
+    }
+  }
+
+  /**
+   * Abre el medio de un mensaje del chat activo. Descarga si hace falta.
+   * Para imágenes/stickers con vista previa activada devuelve 'preview' (la UI
+   * abre el modal); para el resto lo abre con el visor del sistema.
+   *
+   * En mensajes "ver una sola vez" la copia local se guarda ANTES de enviar el
+   * acuse `viewed`, de modo que la foto se puede volver a ver siempre.
+   */
+  async openMedia(targetId: string): Promise<OpenMediaResult> {
+    const chatJid = this.activeChatJid;
+    const rec = chatJid ? this.messages.get(chatJid, targetId) : null;
+    if (!chatJid || !rec) return 'none';
+    if (rec.deleted) {
+      this.showToast('El mensaje fue eliminado.', 'info');
+      return 'none';
+    }
+    if (!rec.media) {
+      this.showToast('Este mensaje no tiene un medio descargable.', 'info');
+      return 'none';
+    }
+
+    let current = rec;
+    if (!(current.mediaState === 'downloaded' && this.mediaStore.exists(current.mediaPath))) {
+      const downloaded = await this.downloadMedia(chatJid, targetId);
+      if (!downloaded?.mediaPath) return 'none';
+      current = downloaded;
+    }
+
+    // Acuse "viewed": una sola vez, después de tener la copia local.
+    if (current.viewOnce && !current.viewOnceViewed) {
+      let marked = false;
+      if (current.fromMe || !this.config.media.viewOnce.markViewed) {
+        // Propio o con el acuse desactivado: solo se registra la vista local.
+        marked = true;
+      } else {
+        marked = await this.sendViewedReceipt(chatJid, current);
+      }
+      if (marked) {
+        this.messages.markViewOnceViewed(chatJid, current.id);
+        this.refresh();
+      }
+    }
+
+    const previewable = current.type === 'image' || current.type === 'sticker';
+    if (previewable && this.config.media.terminalPreview) return 'preview';
+    await this.openMediaExternally(targetId);
+    return 'external';
+  }
+
+  /** Descarga (si hace falta) y abre el medio con el visor predeterminado del sistema. */
+  async openMediaExternally(targetId: string): Promise<boolean> {
+    const chatJid = this.activeChatJid;
+    const rec = chatJid ? this.messages.get(chatJid, targetId) : null;
+    if (!chatJid || !rec?.media) {
+      this.showToast('Este mensaje no tiene un medio descargable.', 'info');
+      return false;
+    }
+    let current = rec;
+    if (!(current.mediaState === 'downloaded' && this.mediaStore.exists(current.mediaPath))) {
+      const downloaded = await this.downloadMedia(chatJid, targetId);
+      if (!downloaded?.mediaPath) return false;
+      current = downloaded;
+    }
+    try {
+      await this.openExternal(this.mediaStore.absPath(current.mediaPath!));
+      return true;
+    } catch (err) {
+      this.logger.warn({ err }, 'No se pudo abrir el medio con el visor del sistema');
+      this.showToast(`No se pudo abrir con el visor del sistema: ${errorMessage(err)}`, 'error');
+      return false;
+    }
+  }
+
+  /** Lee un archivo de la caché local para la vista previa de la TUI. */
+  readMedia(relativePath: string | null | undefined): Buffer | null {
+    try {
+      if (!relativePath || !this.mediaStore.exists(relativePath)) return null;
+      return this.mediaStore.read(relativePath);
+    } catch (err) {
+      this.logger.debug({ err, relativePath }, 'No se pudo leer el medio de la caché');
+      return null;
+    }
+  }
+
+  /**
+   * Envía un archivo del equipo al chat activo (imagen, vídeo, audio o
+   * documento). Guarda una copia local para poder volver a verlo sin descargar.
+   */
+  async sendAttachment(input: AttachmentInput, quotedId?: string | null): Promise<boolean> {
+    const chatJid = this.activeChatJid;
+    if (!chatJid) return false;
+    const sock = this.requireSocket();
+    if (!sock) return false;
+
+    let absPath = cleanUserPath(input.path, homedir());
+    if (!absPath) {
+      this.showToast('Escribe la ruta de un archivo para adjuntar.', 'error');
+      return false;
+    }
+    if (!isAbsolute(absPath)) absPath = resolve(process.cwd(), absPath);
+
+    let stats: ReturnType<typeof statSync>;
+    try {
+      stats = statSync(absPath);
+    } catch {
+      this.showToast('No se encontró el archivo indicado.', 'error');
+      return false;
+    }
+    if (!stats.isFile()) {
+      this.showToast('La ruta indicada no es un archivo.', 'error');
+      return false;
+    }
+    if (stats.size > this.config.media.maxUploadMb * 1024 * 1024) {
+      this.showToast(`El archivo supera el límite de envío (${this.config.media.maxUploadMb} MB).`, 'error');
+      return false;
+    }
+    let buffer: Buffer;
+    try {
+      buffer = readFileSync(absPath);
+    } catch (err) {
+      this.showToast(`No se pudo leer el archivo: ${errorMessage(err)}`, 'error');
+      return false;
+    }
+    if (buffer.length === 0) {
+      this.showToast('El archivo está vacío.', 'error');
+      return false;
+    }
+
+    const fileName = basename(absPath);
+    const mime = mimeForFile(absPath);
+    const kind = attachmentKindFor(mime, fileName);
+    const caption = (input.caption ?? '').trim();
+    const wantsViewOnce = !!input.viewOnce && kind !== 'document';
+    const ptt = kind === 'audio' && /\.(ogg|oga|opus)$/i.test(fileName);
+    const mediaType: MessageType = kind === 'image' ? 'image' : kind === 'video' ? 'video' : kind === 'audio' ? (ptt ? 'voice' : 'audio') : 'document';
+    const mediaInfo: MediaInfo = {
+      mimetype: mime,
+      fileLength: buffer.length,
+      ...(kind === 'document' ? { fileName } : {}),
+      ...(caption ? { caption } : {}),
+      ...(wantsViewOnce ? { viewOnce: true } : {}),
+    };
+
+    let content: Record<string, unknown>;
+    if (kind === 'image') {
+      content = { image: buffer, mimetype: mime, ...(caption ? { caption } : {}), ...(wantsViewOnce ? { viewOnce: true } : {}) };
+    } else if (kind === 'video') {
+      content = { video: buffer, mimetype: mime, ...(caption ? { caption } : {}), ...(wantsViewOnce ? { viewOnce: true } : {}) };
+    } else if (kind === 'audio') {
+      content = { audio: buffer, mimetype: mime, ptt, ...(wantsViewOnce ? { viewOnce: true } : {}) };
+    } else {
+      content = { document: buffer, mimetype: mime, fileName, ...(caption ? { caption } : {}) };
+    }
+
+    try {
+      const quotedTarget = quotedId ? this.messages.get(chatJid, quotedId) ?? null : null;
+      const quoted = quotedTarget ? this.buildQuoted(chatJid, quotedTarget) : undefined;
+      const sent = await sock.sendMessage(chatJid, content as Parameters<WASocket['sendMessage']>[1], quoted ? { quoted } : undefined);
+      if (!sent) {
+        this.showToast('WhatsApp no confirmó el envío del archivo.', 'error');
+        return false;
+      }
+      if (!sent.key?.id) {
+        this.showToast('WhatsApp no devolvió el identificador del mensaje.', 'error');
+        return false;
+      }
+
+      this.ensureChat(chatJid);
+      const normalized: NormalizedMessage = normalizeMessage(sent, { meJid: this.meJid }) ?? {
+        id: sent.key.id,
+        chatJid,
+        senderJid: this.meJid,
+        fromMe: true,
+        type: mediaType,
+        body: caption,
+        timestamp: Math.floor(Date.now() / 1000),
+        status: 'sent',
+        quoted: null,
+        media: null,
+        deleted: false,
+        editedAt: null,
+      };
+      // El eco del servidor suele traer campos en undefined; no deben pisar los locales.
+      const serverMedia = Object.fromEntries(Object.entries(normalized.media ?? {}).filter(([, value]) => value !== undefined));
+      normalized.media = {
+        ...mediaInfo,
+        ...serverMedia,
+        ...(wantsViewOnce ? { viewOnce: true } : {}),
+      };
+      if (!normalized.body && caption) normalized.body = caption;
+      if (normalized.id !== sent.key.id) normalized.id = sent.key.id;
+      // El tipo local manda: el eco del servidor puede no distinguir nota de voz.
+      normalized.type = mediaType;
+      if (quotedTarget && !normalized.quoted) {
+        normalized.quoted = { id: quotedTarget.id, senderJid: quotedTarget.senderJid, body: quotedBodyFor(quotedTarget) };
+      }
+
+      this.messages.upsert(normalized, { raw: safeStringify(sent) });
+      try {
+        const saved = this.media.saveBuffer({
+          chatJid,
+          messageId: normalized.id,
+          buffer,
+          media: normalized.media,
+          type: normalized.type,
+        });
+        this.messages.setMediaDownloaded(chatJid, normalized.id, { path: saved.path, bytes: saved.bytes });
+      } catch (err) {
+        this.logger.warn({ err }, 'No se pudo guardar la copia local del archivo enviado');
+      }
+      this.refreshChatPreview(chatJid);
+      this.refresh();
+      const label = ATTACHMENT_LABELS[kind];
+      this.showToast(`${label} enviad${kind === 'document' ? 'o' : 'a'}${wantsViewOnce ? ' (una sola vez)' : ''}`, 'success');
+      return true;
+    } catch (err) {
+      this.logger.warn({ err }, 'Error enviando archivo');
+      this.showToast(`No se pudo enviar el archivo: ${errorMessage(err)}`, 'error');
+      return false;
+    }
   }
 
   /** Envía un mensaje de texto al chat activo. Devuelve true si se envió. */
@@ -951,6 +1333,7 @@ export class AppController extends EventEmitter<{ notify: [NotificationInfo]; ch
     if (!chatJid || !msg) return false;
 
     if (!msg.fromMe) {
+      if (msg.mediaPath) this.mediaStore.remove(msg.mediaPath);
       this.messages.delete(chatJid, targetId);
       this.refreshChatPreview(chatJid);
       this.refresh();
@@ -963,6 +1346,10 @@ export class AppController extends EventEmitter<{ notify: [NotificationInfo]; ch
     try {
       await sock.sendMessage(chatJid, { delete: this.messageKeyFor(chatJid, msg) });
       this.messages.markDeleted(chatJid, msg.id);
+      if (msg.mediaPath) {
+        this.mediaStore.remove(msg.mediaPath);
+        this.messages.setMediaState(chatJid, msg.id, 'none', { clearPath: true });
+      }
       this.refreshChatPreview(chatJid);
       this.refresh();
       return true;

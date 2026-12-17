@@ -32,6 +32,8 @@ export interface MediaInfo {
   height?: number;
   pageCount?: number;
   caption?: string;
+  /** El remitente lo envió como "ver una sola vez". */
+  viewOnce?: boolean;
 }
 
 export interface QuotedInfo {
@@ -128,6 +130,36 @@ export function shouldUpgradeStatus(current: MessageStatus, next: MessageStatus)
   if (next === 'error') return current !== 'read' && current !== 'played' && current !== 'delivered';
   if (current === 'error') return true;
   return STATUS_RANK[next] > STATUS_RANK[current];
+}
+
+/**
+ * Detecta si un mensaje es de "ver una sola vez". Debe llamarse sobre el
+ * contenido ORIGINAL (antes de desenvolver): `normalizeMessageContent` quita
+ * los envoltorios viewOnceMessage* y se perdería la marca. También mira el
+ * flag interno `viewOnce` y `key.isViewOnce` (respaldo que pone Baileys).
+ */
+export function isViewOnceContent(message: proto.IMessage | null | undefined, key?: { isViewOnce?: boolean | null } | null): boolean {
+  if (key?.isViewOnce) return true;
+  if (!message) return false;
+
+  const visit = (content: LooseContent | undefined, depth: number): boolean => {
+    if (!content || depth > 6) return false;
+    // Envoltorios view-once (v1, v2 y extensión v2).
+    if (content.viewOnceMessage || content.viewOnceMessageV2 || content.viewOnceMessageV2Extension) return true;
+    // La marca también puede viajar en el flag interno del medio.
+    const media = content.imageMessage ?? content.videoMessage ?? content.audioMessage;
+    if (media?.viewOnce) return true;
+    // Un view-once puede venir dentro de un efímero u otro envoltorio.
+    const nested =
+      content.ephemeralMessage?.message ??
+      content.documentWithCaptionMessage?.message ??
+      content.associatedChildMessage?.message ??
+      content.editedMessage ??
+      undefined;
+    return nested ? visit(nested as LooseContent, depth + 1) : false;
+  };
+
+  return visit(message as LooseContent, 0);
 }
 
 /** Texto legible y corto de cualquier contenido (usado en citas y previews). */
@@ -304,6 +336,7 @@ export function normalizeMessage(raw: WAMessage | null | undefined, opts: Normal
   const chatJid = bareJid(raw.key.remoteJid);
   if (isIgnoredJid(chatJid)) return null;
 
+  const viewOnce = isViewOnceContent(raw.message as proto.IMessage | undefined, raw.key as { isViewOnce?: boolean | null });
   let content = normalizeMessageContent(raw.message as proto.IMessage | undefined) as LooseContent | undefined;
   if (!content || Object.keys(content).length === 0) return null;
 
@@ -345,7 +378,8 @@ export function normalizeMessage(raw: WAMessage | null | undefined, opts: Normal
     type,
     body,
     quoted,
-    media,
+    // La marca view-once solo tiene sentido si hay un medio asociado.
+    media: media && viewOnce ? { ...media, viewOnce: true } : media,
     deleted: false,
     editedAt,
   };

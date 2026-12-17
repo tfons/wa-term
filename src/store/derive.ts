@@ -19,6 +19,7 @@ export function buildPreview(msg: MessageRecord, isGroup: boolean, nameOf: (jid:
   if (msg.deleted || msg.type === 'deleted') {
     text = '🚫 Mensaje eliminado';
   } else {
+    const label = msg.media?.viewOnce ? `${mediaLabel(msg.type)} (una vez)` : mediaLabel(msg.type);
     switch (msg.type) {
       case 'text':
         text = msg.body;
@@ -27,13 +28,13 @@ export function buildPreview(msg: MessageRecord, isGroup: boolean, nameOf: (jid:
       case 'video':
       case 'document': {
         const detail = msg.body || (msg.type === 'document' ? msg.media?.fileName ?? '' : '');
-        text = detail ? `${mediaLabel(msg.type)} ${detail}` : mediaLabel(msg.type);
+        text = detail ? `${label} ${detail}` : label;
         break;
       }
       case 'voice':
       case 'audio': {
         const seconds = msg.media?.seconds ? ` (${formatDuration(msg.media.seconds)})` : '';
-        text = `${mediaLabel(msg.type)}${seconds}`;
+        text = `${label}${seconds}`;
         break;
       }
       case 'poll':
@@ -42,7 +43,7 @@ export function buildPreview(msg: MessageRecord, isGroup: boolean, nameOf: (jid:
       case 'sticker':
       case 'location':
       case 'contact':
-        text = msg.body || mediaLabel(msg.type);
+        text = msg.body || label;
         break;
       default:
         text = msg.body || mediaLabel(msg.type) || '';

@@ -1,10 +1,13 @@
 #!/usr/bin/env node
 import { rmSync } from 'node:fs';
+import { join } from 'node:path';
 import { render } from 'ink';
 import { createControllerFromEnv, type AppController } from './app/controller.js';
 import { APP_VERSION, helpText, parseCliArgs } from './cli.js';
 import { App } from './tui/App.js';
 import { resolvePaths } from './config/paths.js';
+import { MediaStore } from './media/store.js';
+import { openDatabase } from './store/db.js';
 
 function waitForOpen(controller: AppController, timeoutMs: number): Promise<boolean> {
   if (controller.getSnapshot().phase === 'open') return Promise.resolve(true);
@@ -61,15 +64,33 @@ async function main(): Promise<void> {
 
   const paths = resolvePaths(process.env);
 
+  const exclusiveFlags = [opts.reset, opts.logout, opts.cleanMedia].filter(Boolean).length;
+  if (exclusiveFlags > 1) {
+    console.error('Usa solo una de estas opciones a la vez: --reset, --logout, --clean-media.');
+    process.exitCode = 1;
+    return;
+  }
+
   if (opts.reset) {
-    if (opts.logout) {
-      console.error('Usa --reset o --logout, no ambos a la vez.');
-      process.exitCode = 1;
-      return;
-    }
     rmSync(paths.authDir, { recursive: true, force: true });
     console.log(`Credenciales locales eliminadas: ${paths.authDir}`);
-    console.log('La caché de chats se conserva. El próximo arranque pedirá vincular de nuevo.');
+    console.log('La caché de chats y medios se conserva. El próximo arranque pedirá vincular de nuevo.');
+    return;
+  }
+
+  if (opts.cleanMedia) {
+    new MediaStore(paths.home).clearAll();
+    if (paths.dbFile) {
+      try {
+        const db = openDatabase(paths.dbFile);
+        db.prepare("UPDATE messages SET media_state = 'none', media_path = NULL, media_bytes = NULL, downloaded_at = NULL").run();
+        db.close();
+      } catch {
+        // La caché de mensajes puede no existir todavía; los archivos ya se borraron.
+      }
+    }
+    console.log(`Caché de medios eliminada: ${join(paths.home, 'media')}`);
+    console.log('Los chats y la sesión se conservan; los medios se volverán a descargar al abrirlos.');
     return;
   }
 
