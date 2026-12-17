@@ -94,11 +94,40 @@ function createSession(args, env) {
     const start = Date.now();
     while (Date.now() - start < timeoutMs) {
       if (re.test(screenText())) return true;
+      // Si el hijo muere no tiene sentido seguir esperando: el fallo real es
+      // "no arrancó", no "tardó demasiado", y distinguirlos cambia el arreglo.
+      if (exited) return false;
       await sleep(80);
     }
     return false;
   };
   return { term, screen, screenText, waitFor, isExited: () => exited, exitCode: () => exitCode, raw: () => rawAll, kill: () => killTree(term.pid) };
+}
+
+/**
+ * Vuelca lo que se sabe del hijo cuando no dibujó lo esperado.
+ *
+ * "La pantalla está vacía" es ambiguo y ya nos costó un ciclo de CI: el mismo
+ * mensaje sirve para un proceso que crasheó al arrancar y para uno que sigue
+ * vivo sin escribir. Lo primero se arregla en el arranque, lo segundo en el
+ * drenaje del pseudo-terminal, así que hay que poder separarlos desde el log.
+ */
+function dumpFailure(s, label) {
+  const seen = s.raw();
+  console.log(`No apareció ${label}.`);
+  console.log(`  hijo vivo tras la espera: ${!s.isExited()}`);
+  console.log(`  código de salida: ${s.isExited() ? s.exitCode() : '(aún no ha salido)'}`);
+  console.log(`  bytes recibidos del pseudo-terminal: ${seen.length}`);
+  console.log('--- pantalla ---');
+  console.log(s.screenText() || '(vacía)');
+  console.log('--- raw ---');
+  console.log(seen ? strip(seen).slice(-4000) : '(vacío)');
+  if (!s.isExited() && seen.length === 0) {
+    console.log(
+      'El hijo sigue vivo pero no ha escrito nada: no es un fallo de arranque, ' +
+        'es el pseudo-terminal sin entregar datos (ConPTY no drena la salida).',
+    );
+  }
 }
 
 async function runDemo() {
@@ -129,7 +158,7 @@ async function runDemo() {
   };
 
   if (!(await s.waitFor(/Chats \(3\)/, 25000))) {
-    console.log('No apareció la lista de chats. Pantalla:\n' + s.screenText() + '\n--- raw ---\n' + strip(s.raw()).slice(-1500));
+    dumpFailure(s, 'la lista de chats');
     s.kill();
     process.exit(1);
   }
@@ -236,7 +265,7 @@ async function runQr() {
 
   const ok = await s.waitFor(/No puedes escanear|Vincula tu WhatsApp/, 30000);
   if (!ok) {
-    console.log('No apareció la pantalla de QR. Pantalla:\n' + s.screenText() + '\n--- raw ---\n' + strip(s.raw()).slice(-1800));
+    dumpFailure(s, 'la pantalla de QR');
     s.kill();
     rmSync(home, { recursive: true, force: true });
     process.exit(1);

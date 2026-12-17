@@ -27,6 +27,12 @@ if (!nodePtyAvailable) {
   process.exit(0);
 }
 
+// Deja constancia de dónde corre: un fallo de PTY casi siempre depende de la
+// plataforma y de los binarios precompilados, y sin esto el log no lo dice.
+console.log(
+  `[smoke] plataforma ${process.platform}-${process.arch}, node ${process.versions.node}`,
+);
+
 // `shell: false` a propósito: los argumentos son fijos y no queremos que una
 // variable de entorno rara cambie el comando.
 const child = spawn(process.execPath, ['scripts/pty-driver.mjs', 'demo'], {
