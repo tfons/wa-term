@@ -8,7 +8,7 @@ import pty from 'node-pty';
 import xtermHeadless from '@xterm/headless';
 const { Terminal } = xtermHeadless;
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, rmSync, mkdirSync } from 'node:fs';
+import { chmodSync, existsSync, mkdtempSync, rmSync, mkdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import process from 'node:process';
@@ -88,11 +88,12 @@ function ensureSpawnHelperExecutable() {
     `darwin-${process.arch}`,
     'spawn-helper',
   );
-  try {
-    if (existsSync(helper)) chmodSync(helper, 0o755);
-  } catch {
-    // Si no se puede ajustar, el fallo real lo reportará posix_spawn.
-  }
+  if (!existsSync(helper)) return;
+  // Sin `try/catch` a propósito: este `chmod` es la diferencia entre arrancar y
+  // morir con `posix_spawnp failed`, y un fallo silencioso aquí ya nos costó una
+  // ronda de CI entera. Un error de permisos debe verse, no tragarse; lo que
+  // toleramos es que el helper no exista (otra plataforma, otro layout).
+  chmodSync(helper, 0o755);
 }
 
 function createSession(args, env) {
