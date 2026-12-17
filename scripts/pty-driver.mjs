@@ -117,14 +117,11 @@ function createSession(args, env) {
 /**
  * Vuelca lo que se sabe del hijo cuando no dibujó lo esperado.
  *
- * "La pantalla está vacía" es ambiguo y ya nos costó un ciclo de CI: el mismo
- * mensaje sirve para un proceso que crasheó al arrancar y para uno que sigue
- * vivo sin llegar a dibujar. Hay que poder separarlos desde el log.
- *
- * Ojo con el tercer caso, que es el que se dio en Windows: un hijo vivo que
- * escribió unos pocos bytes y se quedó mudo. Eso NO es el pseudo-terminal sin
- * drenar — si no drenara, no habría bytes. Es el proceso atascado a mitad de
- * arranque, así que el mensaje nombra ese caso en vez de culpar al pty.
+ * "La pantalla está vacía" es ambiguo y ya nos costó dos ciclos de CI. Este
+ * volcado existe para no volver a adivinar, así que se limita a los hechos
+ * medidos —bytes, trozos, secuencias reconocidas— y NO emite un diagnóstico
+ * de causa: las dos veces que este código se atrevió a culpar a alguien
+ * ("el pty no drena", "ya está dibujando") el log de Windows lo desmintió.
  */
 function dumpFailure(s, label) {
   const seen = s.raw();
@@ -135,23 +132,32 @@ function dumpFailure(s, label) {
   console.log(`  bytes recibidos del pseudo-terminal: ${seen.length}`);
   console.log(`  byte del primer ESC[: ${csi === -1 ? '(no llegó ninguno)' : csi}`);
   console.log(`  trozos recibidos (tamaño@instante): ${s.chunkLog()}`);
+  console.log(`  entró al buffer alternativo (ESC[?1049h): ${seen.includes('\u001b[?1049h')}`);
+  console.log(`  ocultó el cursor (ESC[?25l): ${seen.includes('\u001b[?25l')}`);
+  console.log(`  sincronización de frame (ESC[?2026h): ${seen.includes('\u001b[?2026h')}`);
+  console.log(`  hubo preámbulo de avisos de Node: ${/^\(node:\d+\) Warning/.test(seen)}`);
+  console.log('--- primeros 300 bytes (para identificar la secuencia) ---');
+  console.log(seen ? JSON.stringify(seen.slice(0, 300)) : '(vacío)');
   console.log('--- pantalla ---');
   console.log(s.screenText() || '(vacía)');
   console.log('--- raw ---');
   console.log(seen ? strip(seen).slice(-4000) : '(vacío)');
+  // Lo único que se afirma es qué fase del arranque se alcanzó, leyendo las
+  // secuencias que Ink emite en orden. Sin atribuir la causa.
   if (!s.isExited()) {
     if (seen.length === 0) {
-      console.log('El hijo sigue vivo y no escribió nada: el pseudo-terminal no ha entregado salida.');
+      console.log('Fase alcanzada: ninguna, el hijo no escribió nada en toda la espera.');
     } else if (csi === -1) {
+      console.log('Fase alcanzada: el hijo escribió, pero antes de cualquier secuencia de terminal.');
+    } else if (!seen.includes('\u001b[?1049h')) {
+      console.log('Fase alcanzada: empezó a emitir secuencias, pero no llegó a entrar al buffer alternativo.');
+    } else if (!seen.includes('\u001b[?2026h')) {
       console.log(
-        `El hijo sigue vivo y escribió ${seen.length} bytes, pero ninguno es la secuencia de ` +
-          'dibujo de Ink (ESC[): se quedó atascado en el arranque, antes del primer frame.',
+        'Fase alcanzada: entró al buffer alternativo (ESC[?1049h) y ocultó el cursor, ' +
+          'pero no llegó la sincronización de frame (ESC[?2026h) que Ink emite con el primer render.',
       );
     } else {
-      console.log(
-        'El hijo sigue vivo y ya había empezado a dibujar (llegó un ESC[): el atasco es ' +
-          'posterior al primer frame, no del arranque.',
-      );
+      console.log('Fase alcanzada: llegó la sincronización de frame; hubo al menos un render.');
     }
   }
 }
