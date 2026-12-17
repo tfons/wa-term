@@ -23,7 +23,7 @@
   },
   "dependencies": {
     "@whiskeysockets/baileys": "7.2.3",
-    "better-sqlite3": "12.11.1",
+    "better-sqlite3": "13.2.0",
     "ink": "8.0.0",
     "mime-types": "^3.0.2",
     "open": "^11.0.4",
