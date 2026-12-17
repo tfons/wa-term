@@ -1,7 +1,7 @@
 import { Box, Text, useApp, useInput, useWindowSize, type Key } from 'ink';
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import type { AppController, AppSnapshot } from '../app/controller.js';
-import { filterChatViews, summarizeReactions, type ChatView } from '../store/derive.js';
+import { filterChatViews, reactionIndexFor, summarizeReactions, type ChatView } from '../store/derive.js';
 import type { MessageRecord } from '../store/types.js';
 import { formatBytes, formatChatTime, padEndVisible, truncate, truncateStart, visibleWidth } from '../util/format.js';
 import { QUICK_REACTIONS } from './emojis.js';
@@ -92,6 +92,23 @@ function fitRow(left: string, right: string, width: number): string {
   return padEndVisible(truncate(left, lw), lw) + (rw > 0 ? ' ' : '') + right;
 }
 
+/**
+ * Icono que resume el tipo de chat de un vistazo.
+ *
+ * El color de la fila no puede cargar con esto: una fila puede estar a la vez
+ * seleccionada y con mensajes sin leer, y esos son dos ejes distintos. El icono
+ * los separa y el color queda libre para lo que reclama atención ahora.
+ */
+function chatKindIcon(chat: ChatView): string {
+  if (chat.archived) return '🗄';
+  if (chat.isGroup) return '👥';
+  const jid = chat.jid ?? '';
+  // Los canales y las listas de difusión llegan con sufijos propios de Baileys.
+  if (jid.includes('@newsletter')) return '📢';
+  if (jid.includes('@broadcast')) return '📣';
+  return '💬';
+}
+
 function stripControl(text: string): string {
   return text.replace(/[\u0000-\u0008\u000b-\u001f\u007f]/g, '');
 }
@@ -122,14 +139,36 @@ function ChatRow({
   nowMs: number;
 }) {
   const unread = chat.unread > 0;
+  const muted = chat.mutedUntil !== null && chat.mutedUntil * 1000 > nowMs;
   const time = formatChatTime(chat.lastMessageAt, nowMs);
-  const right = `${unread ? `${chat.unread > 99 ? '99+' : chat.unread} ` : ''}${time}`;
-  const left = `${selected ? '▸' : ' '} ${unread ? '● ' : '  '}${chat.displayName}`;
-  const text = fitRow(left, right, width);
+
+  // Línea 1: identidad y urgencia. El contador de sin leer va con el nombre
+  // porque es lo que el ojo busca al recorrer la lista en vertical; la hora se
+  // queda a la derecha, en la columna donde no compite con nada.
+  const badge = unread ? ` ${chat.unread > 99 ? '99+' : chat.unread}` : '';
+  const flags = [chat.pinned ? '📌' : '', muted ? '🔇' : ''].filter(Boolean).join('');
+  const headLeft = `${selected ? '▸' : ' '} ${chatKindIcon(chat)} ${chat.displayName}${badge}`;
+  const headRight = `${flags}${flags && time ? ' ' : ''}${time}`;
+
+  // Línea 2: de qué va el chat. Sin esto, dos chats con el mismo nombre son
+  // indistinguibles hasta abrirlos.
+  const preview = chat.lastPreviewText?.trim() ?? '';
+  const bodyLeft = `    ${preview || '—'}`;
+
+  const headColor = selected ? theme.accent : unread ? theme.warning : undefined;
   return (
-    <Text color={selected ? theme.accent : unread ? theme.warning : undefined} bold={selected || unread} wrap="truncate-end">
-      {text}
-    </Text>
+    <>
+      <Text color={headColor} bold={selected || unread} wrap="truncate-end">
+        {fitRow(headLeft, headRight, width)}
+      </Text>
+      <Text
+        color={selected ? theme.accentSoft : theme.dim}
+        dimColor={!selected}
+        wrap="truncate-end"
+      >
+        {truncate(bodyLeft, width)}
+      </Text>
+    </>
   );
 }
 
@@ -152,7 +191,11 @@ function Sidebar({
   innerHeight: number;
   nowMs: number;
 }) {
-  const listHeight = Math.max(1, innerHeight - 3); // título + búsqueda + pista
+  // Cada chat ocupa ahora DOS líneas (nombre + resumen), así que el cálculo de
+  // filas visibles tiene que trabajar en "chats que caben", no en líneas de
+  // terminal. Si se dejara en líneas, la mitad de la lista quedaría cortada.
+  const rowsHeight = Math.max(1, innerHeight - 3); // título + búsqueda + pista
+  const listHeight = Math.max(1, Math.floor(rowsHeight / 2));
   const start = windowStart(selectedIndex, chats.length, listHeight);
   const visible = chats.slice(start, start + listHeight);
   const title = showArchived ? `Archivados (${chats.length})` : `Chats (${chats.length})`;
@@ -163,7 +206,7 @@ function Sidebar({
         {truncate(title, width)}
       </Text>
       <SearchRow search={search} focused={searchFocused} width={width} />
-      <Box flexDirection="column" height={listHeight} overflowY="hidden">
+      <Box flexDirection="column" height={rowsHeight} overflowY="hidden">
         {visible.length === 0 ? (
           <Text dimColor wrap="truncate-end">
             {truncate(search ? 'Sin resultados.' : showArchived ? 'No hay chats archivados.' : 'Aún no hay chats.', width)}
@@ -381,6 +424,15 @@ export function App({ controller }: { controller: AppController }) {
   }, [controller]);
 
   // Al cambiar de chat: reiniciar estado de la conversación y mover el foco.
+  // Al cambiar de chat: reiniciar el estado de la conversación.
+  //
+  // El foco NO se toca aquí. Este efecto también se dispara al cerrar un chat,
+  // al alternar archivados y en cada refresco que cambie de chat activo, así
+  // que forzar `conversation` sacaba al usuario de la barra lateral cuando
+  // estaba a punto de pulsar `c` (nuevo chat) o navegando entre archivados. La
+  // intención legítima —"al abrir un chat, pasa a la conversación"— se aplica
+  // en los manejadores de la acción, que son los únicos que saben que el
+  // usuario pidió abrir un chat.
   const previousChatRef = useRef<string | null>(snapshot.activeChatJid);
   useEffect(() => {
     if (previousChatRef.current === snapshot.activeChatJid) return;
@@ -396,7 +448,6 @@ export function App({ controller }: { controller: AppController }) {
     setAttachField('path');
     setAttachViewOnce(false);
     setAttachBusy(false);
-    setFocus(snapshot.activeChatJid ? 'conversation' : 'sidebar');
   }, [snapshot.activeChatJid]);
 
   // Mantener siempre un mensaje seleccionado válido (por defecto el último).
@@ -462,10 +513,8 @@ export function App({ controller }: { controller: AppController }) {
       controller.showToast('No hay mensajes para reaccionar.', 'info');
       return;
     }
-    const me = snapshot.me?.id ?? '';
-    const mine = Object.entries(target.reactions).find(([jid]) => jid === me || jid === 'me')?.[1];
-    const idx = mine ? QUICK_REACTIONS.indexOf(mine as (typeof QUICK_REACTIONS)[number]) : -1;
-    setReactIndex(idx >= 0 ? idx : 0);
+    const idx = reactionIndexFor(target.reactions, snapshot.me?.id, snapshot.me?.lid, QUICK_REACTIONS);
+    setReactIndex(idx);
     openOverlay({ kind: 'react', targetId: target.id });
   };
 
@@ -657,6 +706,7 @@ export function App({ controller }: { controller: AppController }) {
             if (ok) {
               setOverlay(null);
               setPrompt('');
+              setFocus('conversation');
             }
           });
           return;
@@ -676,6 +726,7 @@ export function App({ controller }: { controller: AppController }) {
       if (selectedChat) {
         setSearchFocused(false);
         controller.openChat(selectedChat.jid);
+        setFocus('conversation');
       } else {
         setSearchFocused(false);
       }
@@ -729,7 +780,10 @@ export function App({ controller }: { controller: AppController }) {
       return;
     }
     if (key.return) {
-      if (selectedChat) controller.openChat(selectedChat.jid);
+      if (selectedChat) {
+        controller.openChat(selectedChat.jid);
+        setFocus('conversation');
+      }
       return;
     }
     if (key.tab) {
@@ -778,6 +832,12 @@ export function App({ controller }: { controller: AppController }) {
   };
 
   const handleConversationKey = (input: string, key: Key) => {
+    // La ayuda se comprueba antes que el texto libre, así que `?` la abre y no
+    // se inserta el carácter en el compositor.
+    if (input === '?' && !key.meta && !key.ctrl) {
+      openOverlay({ kind: 'help' });
+      return;
+    }
     if (key.tab) {
       setFocus('sidebar');
       return;

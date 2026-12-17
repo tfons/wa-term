@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { renderMessageLines, windowLines, windowStart } from '../src/tui/render.js';
 import type { MessageRecord } from '../src/store/types.js';
 import { visibleWidth } from '../src/util/format.js';
+import { ownReaction, ownReactionJids, reactionIndexFor } from '../src/store/derive.js';
 
 const CHAT = '5491133333333@s.whatsapp.net';
 const OTHER = '5491144444444@s.whatsapp.net';
@@ -43,7 +44,7 @@ describe('renderMessageLines', () => {
     expect(lines[0]).toMatchObject({ tone: 'dim' });
     expect(lines[0]!.text).toContain('Hoy');
     expect(lines[1]).toMatchObject({ text: '  10:05 Ana', msgId: 'm' });
-    expect(lines[2]).toMatchObject({ text: '    hola', msgId: 'm' });
+    expect(lines[2]).toMatchObject({ text: '      hola', msgId: 'm' });
   });
 
   it('marca mensajes propios, ticks, editados y selección', () => {
@@ -53,11 +54,14 @@ describe('renderMessageLines', () => {
     );
     const own = lines.filter((l) => l.msgId === 'a');
     expect(own[0]).toMatchObject({ tone: 'own', inverse: true });
-    expect(own[0]!.text).toBe('▸ 10:05 Tú ✓✓ · editado');
-    expect(own[1]).toMatchObject({ tone: 'own', inverse: true, text: '    mío' });
+    expect(own[0]!.text).toBe('▸ 10:05 Tú ✓✓ editado');
+    expect(own[1]).toMatchObject({ tone: 'own', inverse: true, text: '▏     mío' });
+    // 'b' va agrupado con 'a' (mismo autor, mismo día): no repite cabecera y su
+    // cuerpo hereda el desplazamiento del bloque propio.
     const other = lines.filter((l) => l.msgId === 'b');
-    expect(other[0]!.text).toBe('  10:05 Tú ✓✓');
-    expect(other[0]!.inverse).toBe(false);
+    expect(other.some((l) => l.text.includes('10:05'))).toBe(false);
+    expect(other[other.length - 1]!.text).toBe('▏     leído');
+    expect(other.every((l) => l.inverse === false)).toBe(true);
   });
 
   it('incluye remitente en grupos y cita del mensaje respondido', () => {
@@ -69,7 +73,7 @@ describe('renderMessageLines', () => {
     expect(lines[1]!.bold).toBe(true);
     expect(lines[2]!.text).toContain('│ Ana: pregunta');
     expect(lines[2]!.tone).toBe('dim');
-    expect(lines[3]!.text).toBe('    respuesta');
+    expect(lines[3]!.text).toBe('      respuesta');
   });
 
   it('muestra medios, notas de voz, eliminados y reacciones', () => {
@@ -84,13 +88,13 @@ describe('renderMessageLines', () => {
       { width: 60, isGroup: false, nameOf, nowMs: NOW },
     );
     const bodyOf = (id: string) => lines.filter((l) => l.msgId === id).map((l) => l.text);
-    expect(bodyOf('img')).toContain('    [Foto · 800×600 · Alt+V para ver]');
-    expect(bodyOf('img')).toContain('    mira');
-    expect(bodyOf('doc')).toContain('    [Documento · cf.pdf (2.0 KB) · Alt+V para abrir]');
-    expect(bodyOf('voice')).toContain('    [Nota de voz · 1:15 · Alt+V para abrir]');
-    expect(bodyOf('del')).toContain('    🚫 Mensaje eliminado');
+    expect(bodyOf('img')).toContain('      [Foto · 800×600 · Alt+V para ver]');
+    expect(bodyOf('img')).toContain('      mira');
+    expect(bodyOf('doc')).toContain('      [Documento · cf.pdf (2.0 KB) · Alt+V para abrir]');
+    expect(bodyOf('voice')).toContain('      [Nota de voz · 1:15 · Alt+V para abrir]');
+    expect(bodyOf('del')).toContain('      🚫 Mensaje eliminado');
     expect(bodyOf('del').some((t) => t.includes('👍'))).toBe(false);
-    expect(bodyOf('rx')).toContain('    👍 2  ❤️');
+    expect(bodyOf('rx')).toContain('      👍 2  ❤️');
   });
 
   it('etiqueta medios de una sola vez y su estado en la caché local', () => {
@@ -112,12 +116,12 @@ describe('renderMessageLines', () => {
       { width: 90, isGroup: false, nameOf, nowMs: NOW },
     );
     const bodyOf = (id: string) => lines.filter((l) => l.msgId === id).map((l) => l.text);
-    expect(bodyOf('vo')).toContain('    [Foto de una sola vez · 1280×720 · guardada · Alt+V para ver]');
-    expect(bodyOf('vo')).toContain('    secreto');
-    expect(bodyOf('pending')).toContain('    [Foto · 10×10 · descargando…]');
-    expect(bodyOf('missing')).toContain('    [Foto · 10×10 · ya no disponible]');
-    expect(bodyOf('error')).toContain('    [Video · 0:05 · error al descargar · Alt+V reintentar]');
-    expect(bodyOf('sticker')).toContain('    [Sticker · 512×512 · guardada · Alt+V para ver]');
+    expect(bodyOf('vo')).toContain('      [Foto de una sola vez · 1280×720 · guardada · Alt+V para ver]');
+    expect(bodyOf('vo')).toContain('      secreto');
+    expect(bodyOf('pending')).toContain('      [Foto · 10×10 · descargando…]');
+    expect(bodyOf('missing')).toContain('      [Foto · 10×10 · ya no disponible]');
+    expect(bodyOf('error')).toContain('      [Video · 0:05 · error al descargar · Alt+V reintentar]');
+    expect(bodyOf('sticker')).toContain('      [Sticker · 512×512 · guardada · Alt+V para ver]');
   });
 
   it('separa días distintos y respeta el ancho máximo', () => {
@@ -148,5 +152,57 @@ describe('ventanas de líneas', () => {
     expect(windowStart(10, 20, 5)).toBe(8);
     expect(windowStart(19, 20, 5)).toBe(15);
     expect(windowStart(2, 20, 1)).toBe(2);
+  });
+});
+
+describe('reacción propia', () => {
+  const ME = '5491100000000@s.whatsapp.net';
+  const ME_LID = '99887766554433@lid';
+  const OTRO = '5491144444444@s.whatsapp.net';
+  const QUICK = ['👍', '❤️', '😂', '😮'] as const;
+
+  it('encuentra la reacción propia por el JID de teléfono', () => {
+    expect(ownReaction({ [ME]: '❤️', [OTRO]: '👍' }, ME, ME_LID)).toBe('❤️');
+  });
+
+  it('encuentra la reacción propia por el LID', () => {
+    // Este era el caso que fallaba: el mensaje llegaba con LID y la comparación
+    // solo miraba el JID de teléfono.
+    expect(ownReaction({ [ME_LID]: '😂' }, ME, ME_LID)).toBe('😂');
+  });
+
+  it('encuentra la reacción optimista guardada como "me"', () => {
+    expect(ownReaction({ me: '😮' }, ME, ME_LID)).toBe('😮');
+  });
+
+  it('devuelve null cuando no hay reacción propia', () => {
+    expect(ownReaction({ [OTRO]: '👍' }, ME, ME_LID)).toBeNull();
+    expect(ownReaction({}, ME, ME_LID)).toBeNull();
+  });
+
+  it('tolera que el LID venga vacío o nulo', () => {
+    expect(ownReaction({ [ME]: '👍' }, ME, '')).toBe('👍');
+    expect(ownReaction({ [ME]: '👍' }, ME, null)).toBe('👍');
+    expect(ownReaction({ [ME]: '👍' }, ME, undefined)).toBe('👍');
+  });
+
+  it('no confunde una reacción vacía con una propia', () => {
+    expect(ownReaction({ [ME]: '' }, ME, ME_LID)).toBeNull();
+  });
+
+  it('ownReactionJids no repite JIDs y descarta los vacíos', () => {
+    expect(ownReactionJids(ME, ME)).toEqual([ME, 'me']);
+    expect(ownReactionJids('', null)).toEqual(['me']);
+    expect(ownReactionJids(ME, ME_LID).sort()).toEqual([ME, ME_LID, 'me'].sort());
+  });
+
+  it('reactionIndexFor devuelve la posición del emoji propio', () => {
+    expect(reactionIndexFor({ [ME]: '😂' }, ME, ME_LID, QUICK)).toBe(2);
+    expect(reactionIndexFor({ [ME_LID]: '😮' }, ME, ME_LID, QUICK)).toBe(3);
+  });
+
+  it('reactionIndexFor cae a 0 sin reacción propia o si el emoji no está en la lista', () => {
+    expect(reactionIndexFor({ [OTRO]: '😂' }, ME, ME_LID, QUICK)).toBe(0);
+    expect(reactionIndexFor({ [ME]: '🚀' }, ME, ME_LID, QUICK)).toBe(0);
   });
 });

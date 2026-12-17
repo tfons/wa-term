@@ -15,6 +15,8 @@ export interface CliOptions {
   prune: boolean;
   /** Carpeta de datos alternativa (equivale a WA_TERM_HOME). */
   home: string | null;
+  /** Perfil de cuenta a usar (carpeta dentro de ~/.wa-term/profiles). */
+  profile: string | null;
   error: string | null;
 }
 
@@ -28,6 +30,7 @@ export function parseCliArgs(argv: string[]): CliOptions {
     cleanMedia: false,
     prune: false,
     home: null,
+    profile: null,
     error: null,
   };
 
@@ -78,6 +81,16 @@ export function parseCliArgs(argv: string[]): CliOptions {
         opts.home = value;
         break;
       }
+      case '--profile': {
+        const next = argv[i + 1];
+        const value = inlineValue ?? (next !== undefined && !next.startsWith('-') ? (++i, next) : '');
+        if (!value) {
+          opts.error = 'Falta el nombre después de --profile.';
+          break;
+        }
+        opts.profile = value;
+        break;
+      }
       default:
         opts.error = `Opción no reconocida: ${arg}`;
         break;
@@ -103,6 +116,10 @@ Opciones:
   --prune             Poda el historial según la retención configurada y compacta la caché.
                       Sin límites configurados no borra nada; ver "Retención" abajo.
   --home <carpeta>    Usa otra carpeta de datos (por defecto ~/.wa-term).
+                      Tiene prioridad sobre --profile si se usan los dos.
+  --profile <nombre>  Usa un perfil de cuenta en ~/.wa-term/profiles/<nombre>.
+                      Sirve para llevar varias cuentas sin mezclar credenciales
+                      ni historial. El nombre admite letras, dígitos, "_" y "-".
   -h, --help          Muestra esta ayuda.
   -v, --version       Muestra la versión.
 
@@ -122,6 +139,18 @@ Retención:
   maxMessagesPerChat  mensajes conservados por chat (0 = sin límite)
   maxAgeDays          días conservados (0 = sin límite)
   pruneMedia          borrar también los archivos de medios podados
+
+Envío:
+  El bloque "sending" limita los mensajes que salen para no disparar ráfagas:
+
+    "sending": { "maxPerMinute": 20 }
+
+  maxPerMinute   envíos por minuto (0 = sin límite; por defecto 20)
+
+  Cuenta mensajes, adjuntos, reacciones, ediciones y borrados, y solo
+  descuenta cupo cuando WhatsApp confirma el envío. No es una protección
+  real frente a la detección de uso automatizado: su detección mira muchas
+  más cosas. Solo evita la ráfaga evidente de un script mal escrito.
 
 Variables de entorno:
   WA_TERM_HOME=<carpeta>   Igual que --home.

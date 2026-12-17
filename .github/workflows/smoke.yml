@@ -1,0 +1,51 @@
+# Comprueba que la aplicación sigue arrancando en las tres plataformas.
+#
+# El smoke de PTY abre la TUI de verdad dentro de un pseudo-terminal. Es la
+# única prueba que detecta el fallo más probable de este proyecto —que WhatsApp
+# cambie algo y la pantalla de vinculación deje de aparecer— sin necesitar una
+# cuenta real: si la TUI no dibuja, el job falla.
+#
+# Se ejecuta semanalmente y en cada push, porque el fallo no lo provoca un
+# cambio nuestro.
+name: smoke
+
+on:
+  push:
+    branches: [main, 'dev/**']
+  pull_request:
+  schedule:
+    # Lunes a las 06:00 UTC: antes de la semana de trabajo, para que un cambio
+    # de WhatsApp se vea el lunes y no a mitad de un PR.
+    - cron: '0 6 * * 1'
+  workflow_dispatch:
+
+jobs:
+  check:
+    name: check (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      # Sin `fail-fast`: si falla en Linux queremos saber igualmente si Windows
+      # también falla, que es lo que distingue "código roto" de "plataforma
+      # rota".
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      # `npm ci` y no `npm install`: respeta el package-lock y falla si no
+      # cuadra, que es justo lo que se quiere comprobar en CI.
+      - name: Instalar dependencias
+        run: npm ci
+
+      # `check` incluye typecheck + tests + el smoke de PTY. El smoke se omite
+      # con aviso si node-pty no se puede cargar en esa plataforma.
+      - name: Verificar
+        run: npm run check
+        env:
+          CI: '1'

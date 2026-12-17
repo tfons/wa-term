@@ -9,6 +9,7 @@ import {
   statusTicks,
   truncate,
   truncateKeep,
+  visibleWidth,
   wrapText,
 } from '../util/format.js';
 import { mediaLabel } from '../whatsapp/content.js';
@@ -35,9 +36,23 @@ export interface RenderMessagesOptions {
   showReactions?: boolean;
 }
 
-function indentLines(lines: string[], indent: number, tone: Tone | undefined, msgId: string, selected: boolean, bold = false): RenderLine[] {
-  const pad = ' '.repeat(indent);
-  return lines.map((text) => ({ text: pad + text, tone, bold, msgId, inverse: selected }));
+/** Sangría del bloque de un mensaje: separa el contenido del borde del panel. */
+const MSG_INDENT = 2;
+/** Sangría del cuerpo respecto al encabezado del mensaje. */
+const BODY_INDENT = 4;
+
+function indentLines(
+  lines: string[],
+  indent: number,
+  tone: Tone | undefined,
+  msgId: string,
+  selected: boolean,
+  bold = false,
+  italic = false,
+  gutter = '  ',
+): RenderLine[] {
+  const pad = gutter + ' '.repeat(Math.max(0, indent - visibleWidth(gutter)));
+  return lines.map((text) => ({ text: pad + text, tone, bold, msgId, inverse: selected, italic }));
 }
 
 function separatorLine(label: string, width: number): RenderLine {
@@ -108,9 +123,9 @@ function mediaHeader(msg: MessageRecord): string {
  */
 export function renderMessageLines(messages: MessageRecord[], opts: RenderMessagesOptions): RenderLine[] {
   const width = Math.max(20, Math.floor(opts.width));
-  const bodyWidth = Math.max(8, width - 4);
   const lines: RenderLine[] = [];
   let previousDay = '';
+  let previousAuthor = '';
 
   for (const msg of messages) {
     const selected = !!opts.selectedId && opts.selectedId === msg.id;
@@ -118,7 +133,8 @@ export function renderMessageLines(messages: MessageRecord[], opts: RenderMessag
     const ts = msg.timestamp;
 
     const day = dayKey(ts);
-    if (day !== previousDay) {
+    const newDay = day !== previousDay;
+    if (newDay) {
       if (previousDay !== '') lines.push({ text: '', msgId: undefined });
       lines.push(separatorLine(formatDateSeparator(ts, opts.nowMs ?? Date.now()), width));
       previousDay = day;
@@ -127,37 +143,75 @@ export function renderMessageLines(messages: MessageRecord[], opts: RenderMessag
     const own = msg.fromMe;
     const deleted = msg.deleted || msg.type === 'deleted';
     const author = own ? 'Tú' : opts.nameOf(msg.senderJid);
-    const clock = formatClock(ts);
-    const ticks = own && !deleted ? statusTicks(msg.status) : '';
-    const edited = msg.editedAt ? ' · editado' : '';
-    const suffix = [ticks, edited.trim()].filter(Boolean).join(' ');
-    const marker = selected ? '▸ ' : '  ';
-    const fixed = 2 + clock.length + 1 + (suffix ? 1 + suffix.length : 0);
-    const authorText = truncate(author, Math.max(4, width - fixed));
-    const headerText = `${marker}${clock} ${authorText}${suffix ? ` ${suffix}` : ''}`;
-    const tone: Tone | undefined = deleted ? 'dim' : own ? 'own' : undefined;
 
-    lines.push({
-      text: truncateKeep(headerText, width),
-      tone,
-      bold: !deleted && !own && opts.isGroup,
-      italic: deleted,
-      inverse: selected,
-      msgId,
-    });
+    // Agrupación: dos mensajes seguidos del mismo autor dentro del mismo día
+    // son una sola intervención. Repetir el nombre en cada uno convierte una
+    // conversación en una lista de cabeceras y esconde lo que importa, que es
+    // el texto. Basta con dejar un poco de aire entre bloques.
+    //
+    // El primer mensaje de la lista nunca agrupa: `previousAuthor` arranca
+    // vacío, así que ningún autor real coincide con él.
+    const sameAuthor = author === previousAuthor && !newDay;
+    const grouped = sameAuthor && !deleted;
+
+    // Todos los bloques comparten sangría. Desplazar los propios a la derecha
+    // parece la traducción obvia del burbujeo de WhatsApp, pero en una terminal
+    // de ancho fijo rompe la columna: el ojo recorre la hora y el autor por una
+    // línea imaginaria, y un mensaje desalineado obliga a reencuadrar en cada
+    // cambio de turno. Lo propio se marca con color y con un canal vertical,
+    // que se lee de un vistazo sin sacrificar el alineado.
+    const blockIndent = MSG_INDENT;
+    const gutter = own ? '▏ ' : '  ';
+    const available = Math.max(12, width - blockIndent);
+    const bodyWidth = Math.max(8, available - (BODY_INDENT - MSG_INDENT));
+
+    if (!grouped) {
+      // El aire entre bloques distintos es lo que hace legible el agrupado;
+      // sin él, dos mensajes seguidos parecen uno con dos párrafos.
+      if (!newDay && lines.length > 0) lines.push({ text: '', msgId: undefined });
+      const clock = formatClock(ts);
+      const ticks = own && !deleted ? statusTicks(msg.status) : '';
+      const edited = msg.editedAt ? 'editado' : '';
+      const suffix = [ticks, edited].filter(Boolean).join(' ');
+      // La cabecera arranca con el mismo canal que el cuerpo. Si se calculasen
+      // por separado, el canal propio saltaría de columna entre la cabecera y
+      // el texto, que es justo lo que el canal existe para evitar.
+      const marker = selected ? '▸ ' : gutter;
+      const fixed = visibleWidth(marker) + clock.length + 1 + (suffix ? 1 + suffix.length : 0);
+      const authorText = truncate(author, Math.max(4, available - fixed));
+      const headerText = `${marker}${clock} ${authorText}${suffix ? ` ${suffix}` : ''}`;
+      const tone: Tone | undefined = deleted ? 'dim' : own ? 'own' : undefined;
+      lines.push({
+        text: truncateKeep(headerText, width),
+        tone,
+        bold: !deleted && !own && opts.isGroup,
+        italic: deleted,
+        inverse: selected,
+        msgId,
+      });
+    }
 
     if (msg.quoted && !deleted) {
       const quotedAuthor = opts.nameOf(msg.quoted.senderJid ?? '');
       const quotedText = msg.quoted.body || '…';
       const quoteLine = `│ ${quotedAuthor}: ${quotedText}`;
       for (const wrapped of wrapText(quoteLine, bodyWidth)) {
-        lines.push({ text: '  ' + wrapped, tone: 'dim', italic: true, msgId, inverse: selected });
+        lines.push({
+          text: gutter + ' '.repeat(Math.max(0, blockIndent + 2 - visibleWidth(gutter))) + wrapped,
+          tone: 'dim',
+          italic: true,
+          msgId,
+          inverse: selected,
+        });
       }
     }
 
     if (deleted) {
-      lines.push(...indentLines(['🚫 Mensaje eliminado'], 4, 'dim', msgId, selected));
+      lines.push(
+        ...indentLines(['🚫 Mensaje eliminado'], blockIndent + BODY_INDENT, 'dim', msgId, selected, false, true, gutter),
+      );
     } else {
+      const bodyTone: Tone | undefined = own ? 'own' : undefined;
       switch (msg.type) {
         case 'text':
         case 'unknown':
@@ -165,7 +219,7 @@ export function renderMessageLines(messages: MessageRecord[], opts: RenderMessag
         case 'contact':
         case 'poll': {
           const wrapped = wrapText(msg.body || '', bodyWidth);
-          lines.push(...indentLines(wrapped, 4, own ? 'own' : undefined, msgId, selected));
+          lines.push(...indentLines(wrapped, blockIndent + BODY_INDENT, bodyTone, msgId, selected, false, false, gutter));
           break;
         }
         case 'image':
@@ -175,15 +229,15 @@ export function renderMessageLines(messages: MessageRecord[], opts: RenderMessag
         case 'audio':
         case 'sticker': {
           const header = mediaHeader(msg);
-          lines.push(...indentLines(wrapText(header, bodyWidth), 4, 'accent', msgId, selected));
+          lines.push(...indentLines(wrapText(header, bodyWidth), blockIndent + BODY_INDENT, 'accent', msgId, selected, false, false, gutter));
           if (msg.body) {
-            lines.push(...indentLines(wrapText(msg.body, bodyWidth), 4, own ? 'own' : undefined, msgId, selected));
+            lines.push(...indentLines(wrapText(msg.body, bodyWidth), blockIndent + BODY_INDENT, bodyTone, msgId, selected, false, false, gutter));
           }
           break;
         }
         default: {
           const wrapped = wrapText(msg.body || '', bodyWidth);
-          lines.push(...indentLines(wrapped, 4, own ? 'own' : undefined, msgId, selected));
+          lines.push(...indentLines(wrapped, blockIndent + BODY_INDENT, bodyTone, msgId, selected, false, false, gutter));
         }
       }
     }
@@ -192,9 +246,16 @@ export function renderMessageLines(messages: MessageRecord[], opts: RenderMessag
       const summary = summarizeReactions(msg.reactions);
       if (summary.length > 0) {
         const text = summary.map((r) => (r.count > 1 ? `${r.emoji} ${r.count}` : r.emoji)).join('  ');
-        lines.push({ text: '    ' + truncateKeep(text, bodyWidth), tone: 'accent', msgId, inverse: selected });
+        lines.push({
+          text: gutter + ' '.repeat(Math.max(0, blockIndent + BODY_INDENT - visibleWidth(gutter))) + truncateKeep(text, bodyWidth),
+          tone: 'accent',
+          msgId,
+          inverse: selected,
+        });
       }
     }
+
+    previousAuthor = author;
   }
 
   return lines;

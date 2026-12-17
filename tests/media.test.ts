@@ -64,6 +64,33 @@ describe('utilidades de medios', () => {
     expect(cleanUserPath('/tmp/a\\ b.png', '/home/ana')).toBe('/tmp/a b.png');
     expect(cleanUserPath('   ', '/home/ana')).toBe('');
   });
+
+  it('expande variables de entorno en las rutas', () => {
+    const env = { HOME: '/home/ana', USERPROFILE: 'C:\\Users\\ana', MI_FOTO: '/tmp/foto.jpg' };
+    expect(cleanUserPath('$HOME/fotos/x.jpg', '/home/ana', env)).toBe('/home/ana/fotos/x.jpg');
+    expect(cleanUserPath('${HOME}/fotos/x.jpg', '/home/ana', env)).toBe('/home/ana/fotos/x.jpg');
+    expect(cleanUserPath('%USERPROFILE%\\fotos\\x.jpg', 'C:\\Users\\ana', env)).toBe('C:\\Users\\ana\\fotos\\x.jpg');
+    expect(cleanUserPath('$MI_FOTO', '/home/ana', env)).toBe('/tmp/foto.jpg');
+  });
+
+  it('expande ~ que viene de una variable de entorno', () => {
+    // El orden importa: primero se expande la variable y luego la virgulilla,
+    // porque `$VAR` puede contener una `~` que aún no se ha resuelto.
+    expect(cleanUserPath('$PADRE/hijo', '/home/ana', { PADRE: '~' })).toBe(join('/home/ana', 'hijo'));
+  });
+
+  it('deja la ruta intacta si la variable no existe, sin lanzar', () => {
+    const env = { HOME: '/home/ana' };
+    expect(cleanUserPath('$NO_EXISTE/x.jpg', '/home/ana', env)).toBe('$NO_EXISTE/x.jpg');
+    expect(cleanUserPath('${TAMPOCO}/x.jpg', '/home/ana', env)).toBe('${TAMPOCO}/x.jpg');
+    expect(cleanUserPath('%NADA%\\x.jpg', '/home/ana', env)).toBe('%NADA%\\x.jpg');
+  });
+
+  it('no confunde un dólar suelto con una variable', () => {
+    const env = { HOME: '/home/ana' };
+    expect(cleanUserPath('/tmp/precio$', '/home/ana', env)).toBe('/tmp/precio$');
+    expect(cleanUserPath('a$ b', '/home/ana', env)).toBe('a$ b');
+  });
 });
 
 describe('MediaStore', () => {

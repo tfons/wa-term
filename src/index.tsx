@@ -6,7 +6,7 @@ import { cleanMediaCache, pruneHistory, resetCredentials } from './app/maintenan
 import { APP_VERSION, helpText, parseCliArgs } from './cli.js';
 import { App } from './tui/App.js';
 import { loadConfig } from './config/config.js';
-import { resolvePaths, preparePaths } from './config/paths.js';
+import { isValidProfileName, preparePaths, resolvePaths } from './config/paths.js';
 import { formatBytes } from './util/format.js';
 
 function waitForOpen(controller: AppController, timeoutMs: number): Promise<boolean> {
@@ -62,8 +62,19 @@ async function main(): Promise<void> {
     return;
   }
 
-  const paths = resolvePaths(process.env);
+  // El perfil se valida aquí, antes de tocar el disco: un nombre con barras o
+  // con ".." rebotaría contra `resolvePaths`, pero callado. Fallar en voz alta
+  // es mejor que arrancar en el perfil equivocado.
+  if (opts.profile !== null && !isValidProfileName(opts.profile)) {
+    console.error(`Nombre de perfil no válido: ${opts.profile}`);
+    console.error('Admite letras, dígitos, "_" y "-", y no puede ser un nombre reservado de Windows.');
+    process.exitCode = 1;
+    return;
+  }
+
+  const paths = resolvePaths(process.env, opts.profile);
   preparePaths(paths);
+  if (paths.profile) console.log(`Perfil: ${paths.profile} (${paths.home})`);
 
   const exclusiveFlags = [opts.reset, opts.logout, opts.cleanMedia, opts.prune].filter(Boolean).length;
   if (exclusiveFlags > 1) {
@@ -104,7 +115,7 @@ async function main(): Promise<void> {
     return;
   }
 
-  const { controller, logger } = createControllerFromEnv(process.env);
+  const { controller, logger } = createControllerFromEnv(process.env, opts.profile);
 
   if (opts.logout) {
     try {

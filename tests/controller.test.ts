@@ -132,7 +132,7 @@ describe('AppController · recepción y chats', () => {
   it('recibe mensajes, crea el chat con no leídos y marca leído al abrir', async () => {
     const { controller, sock } = ctx;
     const snap0 = controller.getSnapshot();
-    expect(snap0.me).toEqual({ id: ME, name: 'Yo', phone: '5491100000000' });
+    expect(snap0.me).toEqual({ id: ME, name: 'Yo', phone: '5491100000000', lid: null });
     expect(snap0.chats).toHaveLength(0);
 
     const notifications: NotificationInfo[] = [];
@@ -910,5 +910,126 @@ describe('identidad LID ↔ teléfono', () => {
       type: 'notify',
     });
     expect(controller.getSnapshot().chats.find((c) => c.jid === ANA)).toBeDefined();
+  });
+});
+
+describe('AppController · límite de tasa de envío', () => {
+  it('bloquea el envío al superar el límite por minuto', async () => {
+    const { controller, sock } = setup({
+      config: (c) => {
+        c.sending.maxPerMinute = 2;
+      },
+    });
+    controller.openChat(ANA);
+    expect(await controller.sendText('uno')).toBe(true);
+    expect(await controller.sendText('dos')).toBe(true);
+    // El tercero no debe ni llegar al socket: es lo que evita la ráfaga.
+    const antes = sock.sent.length;
+    expect(await controller.sendText('tres')).toBe(false);
+    expect(sock.sent.length).toBe(antes);
+  });
+
+  it('avisa con un toast cuando bloquea, en vez de fallar en silencio', async () => {
+    const { controller } = setup({
+      config: (c) => {
+        c.sending.maxPerMinute = 1;
+      },
+    });
+    controller.openChat(ANA);
+    expect(await controller.sendText('uno')).toBe(true);
+    expect(await controller.sendText('dos')).toBe(false);
+    const toast = controller.getSnapshot().toast;
+    expect(toast).toMatchObject({ kind: 'error' });
+    // El aviso debe decir el límite y cuánto falta, no un "error" genérico.
+    expect(toast!.text).toContain('Límite de 1 mensajes por minuto');
+    expect(toast!.text).toContain('Reintenta en');
+  });
+
+  it('un envío que WhatsApp no confirma no gasta cupo', async () => {
+    // Este es el motivo de que `record()` esté separado de `check()`: si el
+    // cupo se consumiera al intentar, dos fallos dejarían al usuario sin
+    // poder enviar aunque no hubiera enviado nada.
+    const { controller, sock } = setup({
+      config: (c) => {
+        c.sending.maxPerMinute = 2;
+      },
+    });
+    controller.openChat(ANA);
+    sock.sendImpl = () => undefined;
+    expect(await controller.sendText('falla')).toBe(false);
+    expect(await controller.sendText('falla otra vez')).toBe(false);
+    // Con el cupo intacto, el envío siguiente sí se confirma.
+    sock.sendImpl = null;
+    const antes = sock.sent.length;
+    expect(await controller.sendText('ahora si')).toBe(true);
+    expect(sock.sent.length).toBe(antes + 1);
+  });
+
+  it('un error de red durante el envío tampoco gasta cupo', async () => {
+    const { controller, sock } = setup({
+      config: (c) => {
+        c.sending.maxPerMinute = 1;
+      },
+    });
+    controller.openChat(ANA);
+    sock.sendImpl = () => {
+      throw new Error('sin red');
+    };
+    expect(await controller.sendText('falla')).toBe(false);
+    // El único cupo sigue disponible tras el fallo.
+    sock.sendImpl = null;
+    expect(await controller.sendText('ahora si')).toBe(true);
+  });
+
+  it('con el límite a 0 se puede enviar sin restricción', async () => {
+    const { controller, sock } = setup({
+      config: (c) => {
+        c.sending.maxPerMinute = 0;
+      },
+    });
+    controller.openChat(ANA);
+    for (let i = 0; i < 30; i++) {
+      expect(await controller.sendText(`mensaje ${i}`)).toBe(true);
+    }
+    expect(sock.sent.length).toBe(30);
+  });
+
+  it('las reacciones y los borrados también cuentan para el límite', async () => {
+    const { controller, sock } = setup({
+      config: (c) => {
+        c.sending.maxPerMinute = 1;
+      },
+    });
+    controller.openChat(ANA);
+    // Un mensaje entrante nos da algo a lo que reaccionar y que borrar.
+    sock.emit('messages.upsert', {
+      messages: [incomingText(ANA, 'hola', { id: 'r1', ts: 1_700_000_100 })],
+      type: 'notify',
+    });
+    expect(await controller.sendText('respuesta')).toBe(true);
+    // El único cupo ya se gastó: la reacción no debe salir.
+    const antes = sock.sent.length;
+    expect(await controller.react('r1', '👍')).toBe(false);
+    expect(sock.sent.length).toBe(antes);
+  });
+
+  it('el límite es por controlador, no un estado global compartido', async () => {
+    // Dos cuentas (dos perfiles) no deben robarse el cupo entre sí.
+    const a = setup({
+      config: (c) => {
+        c.sending.maxPerMinute = 1;
+      },
+    });
+    const b = setup({
+      config: (c) => {
+        c.sending.maxPerMinute = 1;
+      },
+    });
+    a.controller.openChat(ANA);
+    b.controller.openChat(ANA);
+    expect(await a.controller.sendText('uno')).toBe(true);
+    // `b` agotó su propio cupo, pero el de `a` está intacto en su controlador.
+    expect(await b.controller.sendText('uno')).toBe(true);
+    expect(await a.controller.sendText('dos')).toBe(false);
   });
 });

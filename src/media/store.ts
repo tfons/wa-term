@@ -214,14 +214,38 @@ export class MediaStore {
   }
 }
 
-/** Expande `~` y limpia comillas/espacios que deja el "arrastrar y soltar" en terminales. */
-export function cleanUserPath(input: string, homeDir: string): string {
+/**
+ * Expande `${VAR}`, `$VAR` y `%VAR%` contra el entorno.
+ *
+ * Se aplica **antes** de expandir `~`, porque lo que llega puede ser
+ * `$HOME/foto.jpg` y el resultado tiene que tratarse como una ruta normal.
+ *
+ * Una variable que no existe deja la ruta **tal cual**, sin lanzar: el usuario
+ * que escribe `$MIFOTO/x` probablemente se equivocó de nombre, y es mejor
+ * fallar más tarde con un "no existe el archivo" que abortar el pegoteo del
+ * texto. Los estilos no se mezclan a propósito: en Windows conviven `%VAR%` y
+ * `$env:VAR`, y admitir `$` y `%` en la misma pasada permite pegar rutas de
+ * cualquier origen sin pensarlo.
+ */
+function expandEnvVars(value: string, env: NodeJS.ProcessEnv = process.env): string {
+  return value
+    .replace(/\$\{([A-Za-z_][A-Za-z0-9_]*)\}/g, (match, name: string) => env[name] ?? match)
+    .replace(/\$([A-Za-z_][A-Za-z0-9_]*)/g, (match, name: string) => env[name] ?? match)
+    .replace(/%([A-Za-z_][A-Za-z0-9_]*)%/g, (match, name: string) => env[name] ?? match);
+}
+
+/**
+ * Expande variables de entorno y `~`, y limpia comillas/espacios que deja el
+ * "arrastrar y soltar" en terminales.
+ */
+export function cleanUserPath(input: string, homeDir: string, env: NodeJS.ProcessEnv = process.env): string {
   let p = String(input ?? '').trim();
   if ((p.startsWith('"') && p.endsWith('"')) || (p.startsWith("'") && p.endsWith("'"))) {
     p = p.slice(1, -1).trim();
   }
   // Algunas terminales escapan los espacios como "\ ".
   p = p.replace(/\\( )/g, '$1');
+  p = expandEnvVars(p, env);
   if (p === '~') return homeDir;
   if (p.startsWith('~/') || p.startsWith('~\\')) return join(homeDir, p.slice(2));
   return p;

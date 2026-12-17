@@ -33,7 +33,19 @@ describe('cli', () => {
     expect(text).toContain('--clean-media');
     expect(text).toContain('no oficial');
     expect(text).toContain('número secundario');
+    expect(text).toContain('--profile');
     expect(APP_VERSION).toBe('0.2.0');
+  });
+
+  it('documenta el perfil y el límite de envío en la ayuda', () => {
+    const text = helpText();
+    expect(text).toContain('--profile <nombre>');
+    expect(text).toContain('~/.wa-term/profiles');
+    // El aviso importa tanto como la opción: presentar el límite como una
+    // defensa frente a la detección de WhatsApp sería mentir.
+    expect(text).toContain('maxPerMinute');
+    expect(text).toContain('No es una protección');
+    expect(text).toContain('WA_TERM_HOME');
   });
 });
 
@@ -66,7 +78,7 @@ describe('config y paths', () => {
     const dir = mkdtempSync(join(tmpdir(), 'wa-term-config-'));
     try {
       const file = join(dir, 'config.json');
-      // Config de la v0.1.0: sin bloques `media` ni `retention`.
+      // Config de la v0.1.0: sin bloques `media`, `retention` ni `sending`.
       writeFileSync(file, JSON.stringify({ bell: false, notifications: true, historyLimit: 500 }), 'utf8');
       const loaded = loadConfig(file);
       expect(loaded).toEqual({
@@ -75,6 +87,7 @@ describe('config y paths', () => {
         historyLimit: 500,
         media: defaultConfig.media,
         retention: defaultConfig.retention,
+        sending: defaultConfig.sending,
       });
       // La retención llega desactivada: una config antigua no debe empezar a
       // borrar historial por el simple hecho de actualizar la aplicación.

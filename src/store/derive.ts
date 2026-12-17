@@ -97,6 +97,57 @@ export function searchContacts(contacts: ContactRecord[], query: string, limit =
   return filtered.slice(0, limit);
 }
 
+/**
+ * JIDs con los que WhatsApp identifica a la propia cuenta.
+ *
+ * Son tres y hay que probarlos todos: `meJid` (teléfono), `meLid` (el
+ * identificador opaco, que puede llegar vacío) y el literal `'me'`, que es lo
+ * que usa el optimista local cuando aún no hay socket. Antes esto se escribía
+ * a mano en tres sitios y uno de ellos comparaba contra un JID inexistente, así
+ * que la reacción propia no se reconocía nunca.
+ */
+export function ownReactionJids(meJid: string | null | undefined, meLid: string | null | undefined): string[] {
+  const jids = [meJid, meLid, 'me'].filter((j): j is string => Boolean(j));
+  return [...new Set(jids)];
+}
+
+/**
+ * Emoji con el que la propia cuenta reaccionó a un mensaje, o `null`.
+ *
+ * `reactions` es un mapa `jid → emoji`, y una misma cuenta reacciona una sola
+ * vez, así que basta con el primer JID propio que aparezca.
+ */
+export function ownReaction(
+  reactions: Record<string, string>,
+  meJid: string | null | undefined,
+  meLid: string | null | undefined,
+): string | null {
+  const propios = ownReactionJids(meJid, meLid);
+  for (const [jid, emoji] of Object.entries(reactions)) {
+    if (propios.includes(jid) && emoji) return emoji;
+  }
+  return null;
+}
+
+/**
+ * Índice del emoji propio dentro de la lista rápida del selector.
+ *
+ * Si la propia reacción no está en la lista (o no hay reacción propia) devuelve
+ * 0, que es la posición inicial razonable del selector. Se usa `Math.max(0, …)`
+ * y no `-1` porque el selector no tiene una posición "ninguna".
+ */
+export function reactionIndexFor(
+  reactions: Record<string, string>,
+  meJid: string | null | undefined,
+  meLid: string | null | undefined,
+  quick: readonly string[],
+): number {
+  const mine = ownReaction(reactions, meJid, meLid);
+  if (!mine) return 0;
+  const idx = quick.indexOf(mine);
+  return idx >= 0 ? idx : 0;
+}
+
 /** Agrupa reacciones por emoji conservando el orden de aparición. */
 export function summarizeReactions(reactions: Record<string, string>): Array<{ emoji: string; count: number }> {
   const order: string[] = [];

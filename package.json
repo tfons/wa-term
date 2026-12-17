@@ -14,8 +14,8 @@
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "vitest run",
     "test:watch": "vitest",
-    "check": "npm run typecheck && npm run test",
-    "smoke:pty": "node scripts/pty-driver.mjs demo",
+    "check": "npm run typecheck && npm run test && npm run smoke:pty",
+    "smoke:pty": "node scripts/smoke-check.mjs",
     "smoke:qr": "node scripts/pty-driver.mjs qr"
   },
   "engines": {
