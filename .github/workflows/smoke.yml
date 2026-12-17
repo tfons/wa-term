@@ -57,7 +57,7 @@ jobs:
           CI: '1'
 
       - name: Ejecutar tests
-        run: npm run test
+        run: npm run test -- --reporter=default --reporter=github-actions
         env:
           CI: '1'
 
