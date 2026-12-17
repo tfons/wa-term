@@ -66,7 +66,7 @@ describe('config y paths', () => {
     const dir = mkdtempSync(join(tmpdir(), 'wa-term-config-'));
     try {
       const file = join(dir, 'config.json');
-      // Config de la v0.1.0: sin bloque `media`.
+      // Config de la v0.1.0: sin bloques `media` ni `retention`.
       writeFileSync(file, JSON.stringify({ bell: false, notifications: true, historyLimit: 500 }), 'utf8');
       const loaded = loadConfig(file);
       expect(loaded).toEqual({
@@ -74,7 +74,11 @@ describe('config y paths', () => {
         notifications: true,
         historyLimit: 500,
         media: defaultConfig.media,
+        retention: defaultConfig.retention,
       });
+      // La retención llega desactivada: una config antigua no debe empezar a
+      // borrar historial por el simple hecho de actualizar la aplicación.
+      expect(loaded.retention).toEqual({ maxMessagesPerChat: 0, maxAgeDays: 0, pruneMedia: false });
 
       // Bloque parcial: se completan solo los huecos.
       writeFileSync(

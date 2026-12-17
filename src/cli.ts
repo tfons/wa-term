@@ -11,6 +11,8 @@ export interface CliOptions {
   logout: boolean;
   /** Borra los medios descargados en la caché local y sale. */
   cleanMedia: boolean;
+  /** Poda el historial según la retención configurada y compacta la caché. */
+  prune: boolean;
   /** Carpeta de datos alternativa (equivale a WA_TERM_HOME). */
   home: string | null;
   error: string | null;
@@ -24,6 +26,7 @@ export function parseCliArgs(argv: string[]): CliOptions {
     reset: false,
     logout: false,
     cleanMedia: false,
+    prune: false,
     home: null,
     error: null,
   };
@@ -51,6 +54,9 @@ export function parseCliArgs(argv: string[]): CliOptions {
         break;
       case '--clean-media':
         opts.cleanMedia = true;
+        break;
+      case '--prune':
+        opts.prune = true;
         break;
       case '--pair': {
         const next = argv[i + 1];
@@ -94,6 +100,8 @@ Opciones:
   --logout            Cierra la sesión en WhatsApp y borra las credenciales locales.
   --reset             Borra las credenciales locales (para empezar de cero).
   --clean-media       Borra las fotos, audios y documentos descargados en la caché local.
+  --prune             Poda el historial según la retención configurada y compacta la caché.
+                      Sin límites configurados no borra nada; ver "Retención" abajo.
   --home <carpeta>    Usa otra carpeta de datos (por defecto ~/.wa-term).
   -h, --help          Muestra esta ayuda.
   -v, --version       Muestra la versión.
@@ -103,6 +111,17 @@ Datos:
   Caché de chats/mensajes: <home>/cache.db
   Medios descargados:      <home>/media       (incluye fotos de "una sola vez": protégelo)
   Logs técnicos:           <home>/logs/wa-term.log
+
+Retención:
+  El bloque "retention" de <home>/config.json controla la poda. Por defecto
+  no se borra nada (los tres valores a 0/false) para no destruir historial
+  sin que lo pidas. Si quieres que la caché no crezca sin control:
+
+    "retention": { "maxMessagesPerChat": 5000, "maxAgeDays": 365, "pruneMedia": true }
+
+  maxMessagesPerChat  mensajes conservados por chat (0 = sin límite)
+  maxAgeDays          días conservados (0 = sin límite)
+  pruneMedia          borrar también los archivos de medios podados
 
 Variables de entorno:
   WA_TERM_HOME=<carpeta>   Igual que --home.

@@ -5,7 +5,7 @@ import { ensurePrivateDir, ensurePrivateFile } from '../util/perms.js';
 export type Db = Database.Database;
 
 /** Versión actual del esquema (PRAGMA user_version). */
-export const SCHEMA_VERSION = 1;
+export const SCHEMA_VERSION = 2;
 
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS chats (
@@ -61,6 +61,14 @@ CREATE TABLE IF NOT EXISTS meta (
   key TEXT PRIMARY KEY,
   value TEXT
 );
+
+CREATE TABLE IF NOT EXISTS contact_aliases (
+  jid TEXT PRIMARY KEY,
+  canonical_jid TEXT NOT NULL,
+  source TEXT NOT NULL DEFAULT 'lid',
+  updated_at INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_contact_aliases_canonical ON contact_aliases(canonical_jid);
 `;
 
 /** Columnas añadidas en la versión 1 (medios y view-once). */

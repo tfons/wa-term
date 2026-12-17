@@ -3,7 +3,7 @@ import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'reac
 import type { AppController, AppSnapshot } from '../app/controller.js';
 import { filterChatViews, summarizeReactions, type ChatView } from '../store/derive.js';
 import type { MessageRecord } from '../store/types.js';
-import { formatChatTime, padEndVisible, truncate, truncateStart, visibleWidth } from '../util/format.js';
+import { formatBytes, formatChatTime, padEndVisible, truncate, truncateStart, visibleWidth } from '../util/format.js';
 import { QUICK_REACTIONS } from './emojis.js';
 import { ConnectScreen } from './ConnectScreen.js';
 import { ImagePreview } from './ImagePreview.js';
@@ -22,6 +22,13 @@ type Overlay =
   | { kind: 'edit'; targetId: string };
 
 type AttachField = 'path' | 'caption';
+
+/**
+ * A partir de este tamaño el pie de la aplicación sugiere podar la caché. Es
+ * un umbral alto a propósito: avisar antes de que moleste convierte el aviso en
+ * ruido y se deja de leer. 1 GB es donde el usuario ya nota el disco.
+ */
+const CACHE_WARN_BYTES = 1024 * 1024 * 1024;
 
 const HELP_SECTIONS: Array<{ title: string; entries: Array<[string, string]> }> = [
   {
@@ -879,6 +886,12 @@ export function App({ controller }: { controller: AppController }) {
       focus === 'conversation' && activeChat
         ? 'Enter enviar · Alt+V ver · Alt+A adjuntar · Alt+R responder · Alt+E reaccionar · Alt+D eliminar · Tab chats'
         : '↑/↓ mover · Enter abrir · / buscar · c nuevo · ? ayuda · q salir';
+    // El aviso de caché grande gana a las pistas de atajos: si el disco se está
+    // llenando, eso es más urgente que recordar cómo se busca un chat.
+    if (snapshot.cacheBytes >= CACHE_WARN_BYTES) {
+      footerLeft = `⚠ caché de ${formatBytes(snapshot.cacheBytes)} · poda con "wa-term --prune"`;
+      footerColor = theme.warning;
+    }
   }
 
   const promptOverlay = overlay?.kind === 'react' || overlay?.kind === 'delete' || overlay?.kind === 'edit' ? overlay : null;

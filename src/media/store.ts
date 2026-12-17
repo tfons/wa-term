@@ -1,4 +1,5 @@
-import { copyFileSync, existsSync, readFileSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, readdirSync, readFileSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import type { Dirent } from 'node:fs';
 import { dirname, extname, join, resolve, sep } from 'node:path';
 import mime from 'mime-types';
 import { ensurePrivateDir, ensurePrivateFile, FILE_MODE } from '../util/perms.js';
@@ -172,6 +173,39 @@ export class MediaStore {
     } catch {
       /* no existía o no se pudo borrar */
     }
+  }
+
+  /**
+   * Suma el tamaño de todos los archivos de la caché de medios.
+   *
+   * Recorre el árbol a mano en vez de usar `du` para no depender de utilidades
+   * del sistema. Es tolerante a fallos: un archivo que desaparece a mitad del
+   * recorrido no debe tumbar el cálculo, porque esto se usa para un aviso.
+   */
+  totalBytes(): number {
+    let total = 0;
+    const walk = (dir: string): void => {
+      let entries: Dirent[];
+      try {
+        entries = readdirSync(dir, { withFileTypes: true });
+      } catch {
+        return;
+      }
+      for (const entry of entries) {
+        const full = join(dir, entry.name);
+        if (entry.isDirectory()) {
+          walk(full);
+        } else if (entry.isFile()) {
+          try {
+            total += statSync(full).size;
+          } catch {
+            /* el archivo desapareció entre el readdir y el stat */
+          }
+        }
+      }
+    };
+    walk(this.mediaDir);
+    return total;
   }
 
   /** Elimina toda la caché de medios descargados. */

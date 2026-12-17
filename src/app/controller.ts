@@ -22,6 +22,7 @@ import { MediaDownloadError, MediaService } from '../media/service.js';
 import { cleanUserPath, MediaStore, mimeForFile } from '../media/store.js';
 import { openDatabase, type Db } from '../store/db.js';
 import { ChatRepo } from '../store/chats.repo.js';
+import { ContactAliasRepo } from '../store/contact-aliases.repo.js';
 import { ContactRepo } from '../store/contacts.repo.js';
 import { MessageRepo } from '../store/messages.repo.js';
 import { buildPreview, deriveChatViews, resolveChatName, totalUnread, type ChatView } from '../store/derive.js';
@@ -85,6 +86,8 @@ export interface AppSnapshot {
   unreadTotal: number;
   toast: Toast | null;
   historyProgress: number | null;
+  /** Bytes ocupados por `cache.db` + `media/`; se recalcula como mucho cada minuto. */
+  cacheBytes: number;
 }
 
 export interface NotificationInfo {
@@ -166,6 +169,7 @@ export class AppController extends EventEmitter<{ notify: [NotificationInfo]; ch
   private readonly chats: ChatRepo;
   private readonly messages: MessageRepo;
   private readonly contacts: ContactRepo;
+  private readonly aliases: ContactAliasRepo;
   private readonly connection: WaConnection;
   private readonly ownsConnection: boolean;
   private readonly mediaStore: MediaStore;
@@ -191,6 +195,9 @@ export class AppController extends EventEmitter<{ notify: [NotificationInfo]; ch
   private socket: WASocket | null = null;
   private snapshot: AppSnapshot;
   private version = 0;
+  /** Último tamaño medido de la caché y cuándo se midió. */
+  private cacheBytes = 0;
+  private cacheBytesAt = 0;
 
   constructor(deps: ControllerDeps) {
     super();
@@ -202,6 +209,7 @@ export class AppController extends EventEmitter<{ notify: [NotificationInfo]; ch
     this.chats = new ChatRepo(this.db);
     this.messages = new MessageRepo(this.db);
     this.contacts = new ContactRepo(this.db);
+    this.aliases = new ContactAliasRepo(this.db);
 
     this.connection =
       deps.connection ??
@@ -236,8 +244,34 @@ export class AppController extends EventEmitter<{ notify: [NotificationInfo]; ch
 
   private refresh(): void {
     if (this.stopped) return;
+    this.refreshCacheBytes();
     this.snapshot = this.buildSnapshot();
     this.emit('change');
+  }
+
+  /**
+   * Mide `cache.db` + `media/` como mucho una vez por minuto.
+   *
+   * Recorrer `media/` puede ser caro con miles de archivos y `refresh()` se
+   * llama en cada mensaje: medir siempre convertiría un refresco barato en una
+   * operación de disco. Un minuto de desfase en un aviso de tamaño no importa.
+   */
+  private refreshCacheBytes(force = false): void {
+    const now = Date.now();
+    if (!force && now - this.cacheBytesAt < 60_000) return;
+    this.cacheBytesAt = now;
+    let total = 0;
+    try {
+      total += statSync(this.paths.dbFile).size;
+    } catch {
+      /* la caché puede no existir todavía */
+    }
+    try {
+      total += this.mediaStore.totalBytes();
+    } catch {
+      /* un fallo al medir los medios no debe impedir el refresco */
+    }
+    this.cacheBytes = total;
   }
 
   private buildSnapshot(): AppSnapshot {
@@ -271,6 +305,7 @@ export class AppController extends EventEmitter<{ notify: [NotificationInfo]; ch
       unreadTotal: totalUnread(chatRecords),
       toast: this.toast,
       historyProgress: this.historyProgress,
+      cacheBytes: this.cacheBytes,
     };
   }
 
@@ -281,6 +316,8 @@ export class AppController extends EventEmitter<{ notify: [NotificationInfo]; ch
    * emparejamiento por teléfono en cuanto el socket está listo.
    */
   async start(pairPhone?: string): Promise<void> {
+    // Primera medida del tamaño de la caché, antes de cualquier refresco.
+    this.refreshCacheBytes(true);
     // Aviso (no bloqueante) si la carpeta de datos es legible por otros usuarios.
     const warning = permissionsWarning(this.paths);
     if (warning) {
@@ -397,6 +434,7 @@ export class AppController extends EventEmitter<{ notify: [NotificationInfo]; ch
     sock.ev.on('chats.update', (list) => this.onChatsUpdate(list));
     sock.ev.on('chats.delete', (jids) => this.onChatsDelete(jids));
     sock.ev.on('messaging-history.set', (data) => this.onHistory(data));
+    sock.ev.on('lid-mapping.update', (mapping) => this.onLidMapping(mapping));
     sock.ev.on('messages.upsert', (ev) => this.onMessagesUpsert(ev.messages, ev.type));
     sock.ev.on('messages.update', (updates) => this.onMessagesUpdate(updates));
     sock.ev.on('messages.delete', (ev) => this.onMessagesDelete(ev));
@@ -427,9 +465,27 @@ export class AppController extends EventEmitter<{ notify: [NotificationInfo]; ch
             updatedAt: now,
           });
         }
+        const pn = bareJid(c.phoneNumber ?? '');
+        const lid = bareJid(c.lid ?? '');
+        if (pn && lid && pn !== lid) this.aliases.set(lid, pn, 'lid');
       }
     });
     tx();
+    this.refresh();
+  }
+
+  /**
+   * Baileys avisa cuando aprende que un LID y un teléfono son la misma persona.
+   * Es la evidencia más limpia que recibimos, así que se registra sin esperar
+   * al siguiente historial.
+   */
+  private onLidMapping(mapping: { lid?: string; pn?: string } | null | undefined): void {
+    if (!mapping) return;
+    const lid = bareJid(mapping.lid ?? '');
+    const pn = bareJid(mapping.pn ?? '');
+    if (!lid || !pn || lid === pn) return;
+    this.aliases.set(lid, pn, 'mapping');
+    this.logger.debug({ lid, pn }, 'Alias de identidad aprendido');
     this.refresh();
   }
 
@@ -446,11 +502,17 @@ export class AppController extends EventEmitter<{ notify: [NotificationInfo]; ch
     });
   }
 
-  /** Nombre guardado del contacto (o null). */
+  /**
+   * Nombre guardado del contacto (o null).
+   *
+   * Se resuelve primero el alias: si el chat llegó por LID pero el nombre está
+   * guardado bajo el JID de teléfono (o al revés), sin esto la lista mostraría
+   * un número en vez del nombre que el usuario ya tiene guardado.
+   */
   private contactName(jid: string): string | null {
     if (!jid) return null;
     if (jid === this.meJid || (this.meLid && jid === this.meLid)) return this.me?.name ?? null;
-    const c = this.contacts.get(jid);
+    const c = this.contacts.get(jid) ?? this.contacts.get(this.aliases.resolve(jid));
     const name = c?.name?.trim() || c?.notify?.trim();
     return name || null;
   }
@@ -596,7 +658,22 @@ export class AppController extends EventEmitter<{ notify: [NotificationInfo]; ch
         for (const jid of ids) {
           this.contacts.upsert({ jid, name: c.name ?? null, notify: c.notify ?? null, phone: phone || null, updatedAt: now });
         }
+        // La misma persona puede llegar con `lid` y `phoneNumber` en el mismo
+        // contacto. Eso es evidencia explícita de equivalencia y es lo único
+        // que alimenta los alias: el JID de teléfono manda como canónico.
+        const pn = bareJid(c.phoneNumber ?? '');
+        const lid = bareJid(c.lid ?? '');
+        if (pn && lid && pn !== lid) this.aliases.set(lid, pn, 'lid');
       }
+    }
+
+    // Los mapeos pn↔lid que envía el propio Baileys en el historial. Hasta
+    // ahora se ignoraban: son la fuente más fiable que tenemos.
+    if (data.lidPnMappings?.length) {
+      const pairs = data.lidPnMappings
+        .map(({ lid, pn }) => ({ jid: bareJid(lid ?? ''), canonicalJid: bareJid(pn ?? '') }))
+        .filter((p) => p.jid && p.canonicalJid && p.jid !== p.canonicalJid);
+      if (pairs.length) this.aliases.setMany(pairs, 'mapping');
     }
 
     const touched = new Set<string>();
