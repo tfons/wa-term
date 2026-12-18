@@ -28,8 +28,15 @@ export function createLogger(logFile: string, debug = false): Logger {
   } catch {
     // Si no se puede crear aquí, pino lo intentará igualmente al escribir.
   }
+  // `sync: true` a propósito: con `sync: false` pino abre el archivo de forma
+  // diferida y mantiene una operación asíncrona pendiente. Si el test borra el
+  // directorio temporal en `afterEach` antes de que pino termine, el siguiente
+  // intento de abrir el archivo falla con ENOENT y vitest lo informa como
+  // "Unhandled Exception", fallando toda la suite. Con `sync: true` no hay
+  // operaciones pendientes tras `flush()`, así que limpiar el directorio es
+  // seguro.
   return pino(
     { level: debug ? 'debug' : 'info', base: undefined },
-    pino.destination({ dest: logFile, sync: false, mode: FILE_MODE }),
+    pino.destination({ dest: logFile, sync: true, mode: FILE_MODE }),
   );
 }
