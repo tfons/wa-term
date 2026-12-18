@@ -18,6 +18,12 @@ import type { Tone } from './theme.js';
 /** Una línea ya estilizada y recortada al ancho del panel. */
 export interface RenderLine {
   text: string;
+  /** Alineación dentro del panel: 'left' (ajena), 'right' (propia), 'center' (separador). */
+  align?: 'left' | 'right' | 'center';
+  /** Si la línea es una burbuja de mensaje (fondo de color propio/ajeno). */
+  bubble?: boolean;
+  /** Si la burbuja es del propio usuario (derecha, verde). */
+  bubbleOwn?: boolean;
   tone?: Tone;
   bold?: boolean;
   italic?: boolean;
@@ -40,6 +46,8 @@ export interface RenderMessagesOptions {
 const MSG_INDENT = 2;
 /** Sangría del cuerpo respecto al encabezado del mensaje. */
 const BODY_INDENT = 4;
+/** Padding interior de cada burbuja (espacios a cada lado del texto). */
+const BUBBLE_PAD = 1;
 
 function indentLines(
   lines: string[],
@@ -56,13 +64,18 @@ function indentLines(
 }
 
 function separatorLine(label: string, width: number): RenderLine {
+  // Separador de día sutil: solo una línea fina con la fecha centrada, en tono
+  // dim para que no compita con los mensajes. Los guías de ambos lados sirven
+  // de respiro visual sin llenar la anchura.
   const middle = ` ${label} `;
   const remaining = Math.max(0, width - middle.length);
   const left = Math.floor(remaining / 2);
   const right = remaining - left;
-  const dashes = (n: number) => '─'.repeat(Math.max(0, n));
-  const line = (remaining >= 4 ? `${dashes(Math.max(0, left - 1))}${middle}${dashes(Math.max(0, right - 1))}` : label);
-  return { text: truncateKeep(line, width), tone: 'dim' };
+  const dash = (n: number) => '─'.repeat(Math.max(0, n));
+  const line = remaining >= 4
+    ? `${dash(Math.max(0, left - 1))}${middle}${dash(Math.max(0, right - 1))}`
+    : label;
+  return { text: truncateKeep(line, width), tone: 'dim', align: 'center' };
 }
 
 function mediaHeader(msg: MessageRecord): string {
@@ -117,6 +130,14 @@ function mediaHeader(msg: MessageRecord): string {
   return `[${parts.join(' · ')}]`;
 }
 
+/** Devuelve las iniciales de un nombre para mostrar en el avatar. */
+export function initials(name: string): string {
+  const parts = name.trim().split(/\s+/).filter(Boolean);
+  if (parts.length === 0) return '?';
+  if (parts.length === 1) return parts[0]!.slice(0, 2).toUpperCase();
+  return (parts[0]![0] + parts[parts.length - 1]![0]).toUpperCase();
+}
+
 /**
  * Convierte la lista de mensajes en líneas de terminal con separadores de día,
  * citas, reacciones, acuses y selección. Es una función pura (testeable).
@@ -154,30 +175,21 @@ export function renderMessageLines(messages: MessageRecord[], opts: RenderMessag
     const sameAuthor = author === previousAuthor && !newDay;
     const grouped = sameAuthor && !deleted;
 
-    // Todos los bloques comparten sangría. Desplazar los propios a la derecha
-    // parece la traducción obvia del burbujeo de WhatsApp, pero en una terminal
-    // de ancho fijo rompe la columna: el ojo recorre la hora y el autor por una
-    // línea imaginaria, y un mensaje desalineado obliga a reencuadrar en cada
-    // cambio de turno. Lo propio se marca con color y con un canal vertical,
-    // que se lee de un vistazo sin sacrificar el alineado.
     const blockIndent = MSG_INDENT;
     const gutter = own ? '▏ ' : '  ';
     const available = Math.max(12, width - blockIndent);
     const bodyWidth = Math.max(8, available - (BODY_INDENT - MSG_INDENT));
+    const clock = formatClock(ts);
+    const ticks = own && !deleted ? statusTicks(msg.status) : '';
+    const edited = msg.editedAt ? 'editado' : '';
+    const suffix = [ticks, edited].filter(Boolean).join(' ');
 
     if (!grouped) {
       // El aire entre bloques distintos es lo que hace legible el agrupado;
       // sin él, dos mensajes seguidos parecen uno con dos párrafos.
       if (!newDay && lines.length > 0) lines.push({ text: '', msgId: undefined });
-      const clock = formatClock(ts);
-      const ticks = own && !deleted ? statusTicks(msg.status) : '';
-      const edited = msg.editedAt ? 'editado' : '';
-      const suffix = [ticks, edited].filter(Boolean).join(' ');
-      // La cabecera arranca con el mismo canal que el cuerpo. Si se calculasen
-      // por separado, el canal propio saltaría de columna entre la cabecera y
-      // el texto, que es justo lo que el canal existe para evitar.
       const marker = selected ? '▸ ' : gutter;
-      const fixed = visibleWidth(marker) + clock.length + 1 + (suffix ? 1 + suffix.length : 0);
+      const fixed = visibleWidth(marker) + clock.length + 1 + (author ? 1 + author.length : 0) + (suffix ? 1 + suffix.length : 0);
       const authorText = truncate(author, Math.max(4, available - fixed));
       const headerText = `${marker}${clock} ${authorText}${suffix ? ` ${suffix}` : ''}`;
       const tone: Tone | undefined = deleted ? 'dim' : own ? 'own' : undefined;
@@ -188,6 +200,7 @@ export function renderMessageLines(messages: MessageRecord[], opts: RenderMessag
         italic: deleted,
         inverse: selected,
         msgId,
+        align: own ? 'right' : 'left',
       });
     }
 
@@ -202,6 +215,7 @@ export function renderMessageLines(messages: MessageRecord[], opts: RenderMessag
           italic: true,
           msgId,
           inverse: selected,
+          align: own ? 'right' : 'left',
         });
       }
     }
@@ -219,7 +233,30 @@ export function renderMessageLines(messages: MessageRecord[], opts: RenderMessag
         case 'contact':
         case 'poll': {
           const wrapped = wrapText(msg.body || '', bodyWidth);
-          lines.push(...indentLines(wrapped, blockIndent + BODY_INDENT, bodyTone, msgId, selected, false, false, gutter));
+          const bubbleLines: RenderLine[] = [];
+          const lastIdx = wrapped.length - 1;
+          for (const [i, w] of wrapped.entries()) {
+            const padInner = ' '.repeat(BUBBLE_PAD);
+            let padded = `${padInner}${w}${padInner}`;
+            // En mensajes propios, la hora y los ticks van al final de la última
+            // línea de la burbuja, alineados a la derecha (estilo WhatsApp).
+            if (own && i === lastIdx && !deleted) {
+              const meta = `${clock}${suffix ? ` ${suffix}` : ''}`;
+              const metaLen = visibleWidth(meta);
+              const padLen = Math.max(0, bodyWidth - visibleWidth(padded) - metaLen);
+              padded = `${padded}${' '.repeat(padLen)}${meta}`;
+            }
+            bubbleLines.push({
+              text: gutter + padded,
+              tone: bodyTone,
+              msgId,
+              inverse: selected,
+              bubble: true,
+              bubbleOwn: own,
+              align: own ? 'right' : 'left',
+            });
+          }
+          lines.push(...bubbleLines);
           break;
         }
         case 'image':
@@ -229,15 +266,80 @@ export function renderMessageLines(messages: MessageRecord[], opts: RenderMessag
         case 'audio':
         case 'sticker': {
           const header = mediaHeader(msg);
-          lines.push(...indentLines(wrapText(header, bodyWidth), blockIndent + BODY_INDENT, 'accent', msgId, selected, false, false, gutter));
+          const bubbleLines: RenderLine[] = [];
+          const lastIdx = wrapText(header, bodyWidth).length - 1;
+          const wrappedHeader = wrapText(header, bodyWidth);
+          for (const [i, w] of wrappedHeader.entries()) {
+            const padInner = ' '.repeat(BUBBLE_PAD);
+            let padded = `${padInner}${w}${padInner}`;
+            if (own && i === lastIdx && !deleted) {
+              const meta = `${clock}${suffix ? ` ${suffix}` : ''}`;
+              const metaLen = visibleWidth(meta);
+              const padLen = Math.max(0, bodyWidth - visibleWidth(padded) - metaLen);
+              padded = `${padded}${' '.repeat(padLen)}${meta}`;
+            }
+            bubbleLines.push({
+              text: gutter + padded,
+              tone: 'accent',
+              msgId,
+              inverse: selected,
+              bubble: true,
+              bubbleOwn: own,
+              align: own ? 'right' : 'left',
+            });
+          }
+          lines.push(...bubbleLines);
           if (msg.body) {
-            lines.push(...indentLines(wrapText(msg.body, bodyWidth), blockIndent + BODY_INDENT, bodyTone, msgId, selected, false, false, gutter));
+            const captionLines: RenderLine[] = [];
+            const wrappedCaption = wrapText(msg.body, bodyWidth);
+            const lastIdx = wrappedCaption.length - 1;
+            for (const [i, w] of wrappedCaption.entries()) {
+              const padInner = ' '.repeat(BUBBLE_PAD);
+              let padded = `${padInner}${w}${padInner}`;
+              if (own && i === lastIdx && !deleted) {
+                const meta = `${clock}${suffix ? ` ${suffix}` : ''}`;
+                const metaLen = visibleWidth(meta);
+                const padLen = Math.max(0, bodyWidth - visibleWidth(padded) - metaLen);
+                padded = `${padded}${' '.repeat(padLen)}${meta}`;
+              }
+              captionLines.push({
+                text: gutter + padded,
+                tone: bodyTone,
+                msgId,
+                inverse: selected,
+                bubble: true,
+                bubbleOwn: own,
+                align: own ? 'right' : 'left',
+              });
+            }
+            lines.push(...captionLines);
           }
           break;
         }
         default: {
           const wrapped = wrapText(msg.body || '', bodyWidth);
-          lines.push(...indentLines(wrapped, blockIndent + BODY_INDENT, bodyTone, msgId, selected, false, false, gutter));
+          const bubbleLines: RenderLine[] = [];
+          const lastIdx = wrapped.length - 1;
+          for (const [i, w] of wrapped.entries()) {
+            const padInner = ' '.repeat(BUBBLE_PAD);
+            let padded = `${padInner}${w}${padInner}`;
+            if (own && i === lastIdx && !deleted) {
+              const meta = `${clock}${suffix ? ` ${suffix}` : ''}`;
+              const metaLen = visibleWidth(meta);
+              const padLen = Math.max(0, bodyWidth - visibleWidth(padded) - metaLen);
+              padded = `${padded}${' '.repeat(padLen)}${meta}`;
+            }
+            bubbleLines.push({
+              text: gutter + padded,
+              tone: bodyTone,
+              msgId,
+              inverse: selected,
+              bubble: true,
+              bubbleOwn: own,
+              align: own ? 'right' : 'left',
+            });
+          }
+          lines.push(...bubbleLines);
         }
       }
     }
@@ -251,6 +353,7 @@ export function renderMessageLines(messages: MessageRecord[], opts: RenderMessag
           tone: 'accent',
           msgId,
           inverse: selected,
+          align: own ? 'right' : 'left',
         });
       }
     }

@@ -3,13 +3,26 @@ export const theme = {
   accent: 'cyan',
   accentSoft: 'cyanBright',
   own: 'green',
+  ownSoft: 'greenBright',
   dim: 'gray',
+  dimSoft: 'gray',
   error: 'red',
   success: 'green',
   warning: 'yellow',
   brand: 'greenBright',
   border: 'gray',
+  borderMuted: 'gray',
   borderActive: 'cyan',
+  surface: 'black',
+  unread: 'yellow',
+  // Colores del rediseño visual (estilo WhatsApp en terminal)
+  sidebar: 'black',        // fondo de la barra lateral
+  sidebarSelected: 'green', // indicador de chat seleccionado (barra lateral izquierda)
+  msgOwn: 'greenBright',   // burbuja de mensaje propio
+  msgOther: 'gray',        // burbuja de mensaje ajeno
+  msgSender: 'cyan',       // nombre del remitente sobre el mensaje
+  badgeUnread: 'green',    // fondo del badge de no leído
+  badgeUnreadText: 'black', // texto del badge de no leído
 } as const;
 
 export type Tone = 'normal' | 'dim' | 'own' | 'accent' | 'error' | 'success' | 'warning' | 'brand';

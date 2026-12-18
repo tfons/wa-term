@@ -44,7 +44,7 @@ describe('renderMessageLines', () => {
     expect(lines[0]).toMatchObject({ tone: 'dim' });
     expect(lines[0]!.text).toContain('Hoy');
     expect(lines[1]).toMatchObject({ text: '  10:05 Ana', msgId: 'm' });
-    expect(lines[2]).toMatchObject({ text: '      hola', msgId: 'm' });
+    expect(lines[2]).toMatchObject({ text: '   hola ', msgId: 'm' });
   });
 
   it('marca mensajes propios, ticks, editados y selección', () => {
@@ -55,12 +55,15 @@ describe('renderMessageLines', () => {
     const own = lines.filter((l) => l.msgId === 'a');
     expect(own[0]).toMatchObject({ tone: 'own', inverse: true });
     expect(own[0]!.text).toBe('▸ 10:05 Tú ✓✓ editado');
-    expect(own[1]).toMatchObject({ tone: 'own', inverse: true, text: '▏     mío' });
+    expect(own[1]).toMatchObject({ tone: 'own', inverse: true, text: expect.stringMatching(/^▏  mío /) });
+    expect(own[1]!.text).toContain('10:05');
     // 'b' va agrupado con 'a' (mismo autor, mismo día): no repite cabecera y su
-    // cuerpo hereda el desplazamiento del bloque propio.
+    // cuerpo hereda el desplazamiento del bloque propio. La hora+ ticks sí van
+    // al final de la burbuja propia (estilo WhatsApp).
     const other = lines.filter((l) => l.msgId === 'b');
-    expect(other.some((l) => l.text.includes('10:05'))).toBe(false);
-    expect(other[other.length - 1]!.text).toBe('▏     leído');
+    expect(other.some((l) => l.text.includes('10:05') && !l.text.startsWith('  10:05'))).toBe(true);
+    expect(other[other.length - 1]!.text).toMatch(/^▏  leído /);
+    expect(other[other.length - 1]!.text).toContain('10:05');
     expect(other.every((l) => l.inverse === false)).toBe(true);
   });
 
@@ -73,7 +76,7 @@ describe('renderMessageLines', () => {
     expect(lines[1]!.bold).toBe(true);
     expect(lines[2]!.text).toContain('│ Ana: pregunta');
     expect(lines[2]!.tone).toBe('dim');
-    expect(lines[3]!.text).toBe('      respuesta');
+    expect(lines[3]!.text).toBe('   respuesta ');
   });
 
   it('muestra medios, notas de voz, eliminados y reacciones', () => {
@@ -88,10 +91,10 @@ describe('renderMessageLines', () => {
       { width: 60, isGroup: false, nameOf, nowMs: NOW },
     );
     const bodyOf = (id: string) => lines.filter((l) => l.msgId === id).map((l) => l.text);
-    expect(bodyOf('img')).toContain('      [Foto · 800×600 · Alt+V para ver]');
-    expect(bodyOf('img')).toContain('      mira');
-    expect(bodyOf('doc')).toContain('      [Documento · cf.pdf (2.0 KB) · Alt+V para abrir]');
-    expect(bodyOf('voice')).toContain('      [Nota de voz · 1:15 · Alt+V para abrir]');
+    expect(bodyOf('img')).toContain('   [Foto · 800×600 · Alt+V para ver] ');
+    expect(bodyOf('img')).toContain('   mira ');
+    expect(bodyOf('doc')).toContain('   [Documento · cf.pdf (2.0 KB) · Alt+V para abrir] ');
+    expect(bodyOf('voice')).toContain('   [Nota de voz · 1:15 · Alt+V para abrir] ');
     expect(bodyOf('del')).toContain('      🚫 Mensaje eliminado');
     expect(bodyOf('del').some((t) => t.includes('👍'))).toBe(false);
     expect(bodyOf('rx')).toContain('      👍 2  ❤️');
@@ -116,12 +119,12 @@ describe('renderMessageLines', () => {
       { width: 90, isGroup: false, nameOf, nowMs: NOW },
     );
     const bodyOf = (id: string) => lines.filter((l) => l.msgId === id).map((l) => l.text);
-    expect(bodyOf('vo')).toContain('      [Foto de una sola vez · 1280×720 · guardada · Alt+V para ver]');
-    expect(bodyOf('vo')).toContain('      secreto');
-    expect(bodyOf('pending')).toContain('      [Foto · 10×10 · descargando…]');
-    expect(bodyOf('missing')).toContain('      [Foto · 10×10 · ya no disponible]');
-    expect(bodyOf('error')).toContain('      [Video · 0:05 · error al descargar · Alt+V reintentar]');
-    expect(bodyOf('sticker')).toContain('      [Sticker · 512×512 · guardada · Alt+V para ver]');
+    expect(bodyOf('vo')).toContain('   [Foto de una sola vez · 1280×720 · guardada · Alt+V para ver] ');
+    expect(bodyOf('vo')).toContain('   secreto ');
+    expect(bodyOf('pending')).toContain('   [Foto · 10×10 · descargando…] ');
+    expect(bodyOf('missing')).toContain('   [Foto · 10×10 · ya no disponible] ');
+    expect(bodyOf('error')).toContain('   [Video · 0:05 · error al descargar · Alt+V reintentar] ');
+    expect(bodyOf('sticker')).toContain('   [Sticker · 512×512 · guardada · Alt+V para ver] ');
   });
 
   it('separa días distintos y respeta el ancho máximo', () => {
