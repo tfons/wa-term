@@ -555,8 +555,22 @@ export class AppController extends EventEmitter<{ notify: [NotificationInfo]; ch
 
   private chatInputFromBaileys(c: Partial<Chat>): ChatUpsertInput | null {
     const rawId = c.id ? String(c.id) : '';
-    const jid = bareJid(rawId);
+    let jid = bareJid(rawId);
     if (!jid || isIgnoredJid(jid)) return null;
+
+    // WhatsApp envía el mismo contacto con dos JIDs diferentes:
+    // - JID de teléfono: 5491122334455@s.whatsapp.net
+    // - LID: 5491122334455-1234567890@lid
+    // bareJid no normaliza entre ellos, así que ON CONFLICT(jid) no detecta
+    // duplicados y el mismo contacto aparece dos veces en la lista.
+    // Si el JID es un LID, extraemos el número de teléfono del inicio del
+    // user part y lo convertimos a JID de teléfono para unificarlos.
+    const lidMatch = jid.match(/^(\d+)-\d+@lid$/);
+    if (lidMatch) {
+      const phoneJid = phoneToJid(lidMatch[1]!);
+      if (phoneJid) jid = phoneJid;
+    }
+
     const input: ChatUpsertInput = {
       jid,
       isGroup: isGroupJid(jid),
