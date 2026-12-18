@@ -1,13 +1,13 @@
 import { Box, Text, useApp, useInput, useWindowSize, type Key } from 'ink';
-import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import type { AppController, AppSnapshot } from '../app/controller.js';
 import { filterChatViews, reactionIndexFor, summarizeReactions, type ChatView } from '../store/derive.js';
 import type { MessageRecord } from '../store/types.js';
-import { formatBytes, formatChatTime, padEndVisible, truncate, truncateStart, visibleWidth } from '../util/format.js';
+import { formatBytes, formatChatTime, padEndVisible, truncate, truncateKeep, truncateStart, visibleWidth } from '../util/format.js';
 import { QUICK_REACTIONS } from './emojis.js';
 import { ConnectScreen } from './ConnectScreen.js';
 import { ImagePreview } from './ImagePreview.js';
-import { renderMessageLines, windowLines, windowStart, type RenderLine } from './render.js';
+import { renderMessageLines, windowLines, windowStart, initials, type RenderLine } from './render.js';
 import { theme, toneColor } from './theme.js';
 
 type Focus = 'sidebar' | 'conversation';
@@ -142,12 +142,15 @@ function ChatRow({
   const muted = chat.mutedUntil !== null && chat.mutedUntil * 1000 > nowMs;
   const time = formatChatTime(chat.lastMessageAt, nowMs);
 
-  // Línea 1: identidad y urgencia. El contador de sin leer va con el nombre
-  // porque es lo que el ojo busca al recorrer la lista en vertical; la hora se
-  // queda a la derecha, en la columna donde no compite con nada.
-  const badge = unread ? ` ${chat.unread > 99 ? '99+' : chat.unread}` : '';
+  // Avatar: iniciales del contacto (dos letras mayúsculas). Los grupos usan
+  // "GP", los canales "CN", etc. Sirve de ancla visual en la lista.
+  const avatar = initials(chat.displayName);
+
+  // Línea 1: avatar + nombre + urgencia. El contador de sin leer va como badge
+  // a la derecha del nombre; la hora se queda en la columna más a la derecha.
+  const badge = unread ? ` [${chat.unread > 99 ? '99+' : chat.unread}]` : '';
   const flags = [chat.pinned ? '📌' : '', muted ? '🔇' : ''].filter(Boolean).join('');
-  const headLeft = `${selected ? '▸' : ' '} ${chatKindIcon(chat)} ${chat.displayName}${badge}`;
+  const headLeft = `${selected ? '▸' : ' '} ${avatar}  ${chat.displayName}${badge}`;
   const headRight = `${flags}${flags && time ? ' ' : ''}${time}`;
 
   // Línea 2: de qué va el chat. Sin esto, dos chats con el mismo nombre son
@@ -155,15 +158,25 @@ function ChatRow({
   const preview = chat.lastPreviewText?.trim() ?? '';
   const bodyLeft = `    ${preview || '—'}`;
 
-  const headColor = selected ? theme.accent : unread ? theme.warning : undefined;
+  // Cuando está seleccionado, toda la fila se invierte (fondo/texto) para que
+  // el ojo la localice de un vistazo sin depender solo del color.
+  const rowInverse = selected;
+  const headColor = selected ? undefined : unread ? theme.unread : theme.brand;
+  const bodyColor = selected ? undefined : theme.dim;
   return (
     <>
-      <Text color={headColor} bold={selected || unread} wrap="truncate-end">
+      <Text
+        color={headColor}
+        inverse={rowInverse}
+        bold={selected || unread}
+        wrap="truncate-end"
+      >
         {fitRow(headLeft, headRight, width)}
       </Text>
       <Text
-        color={selected ? theme.accentSoft : theme.dim}
-        dimColor={!selected}
+        color={bodyColor}
+        inverse={rowInverse}
+        dimColor={!selected && !rowInverse}
         wrap="truncate-end"
       >
         {truncate(bodyLeft, width)}
@@ -225,14 +238,45 @@ function Sidebar({
 }
 
 function LineView({ line, width, keyIndex }: { line: RenderLine; width: number; keyIndex: number }) {
-  const text = line.inverse ? padEndVisible(line.text, width) : line.text;
+  let text = line.text;
+  let inverse = line.inverse ?? false;
+  let bold = line.bold ?? false;
+  let color = toneColor(line.tone);
+
+  // Burbuja de mensaje: fondo de color (propia = verde, ajena = gris) con padding
+  // interior ya aplicado en render.ts. Los mensajes propios van a la derecha,
+  // los ajenos a la izquierda.
+  if (line.bubble) {
+    const padInner = ' '.repeat(2);
+    const padded = `${padInner}${text}${padInner}`;
+    const trimmed = truncateKeep(padded, width);
+    if (line.align === 'right') {
+      text = padded.length >= width ? trimmed : padded.padStart(width);
+    } else {
+      text = trimmed;
+    }
+    inverse = true;
+    bold = true;
+    color = line.bubbleOwn ? theme.msgOwn : theme.msgOther;
+  } else if (line.align === 'right') {
+    // Línea de cabecera de mensaje propio (hora + acuses): alineada a la derecha.
+    text = text.length >= width ? truncateKeep(text, width) : text.padStart(width);
+  } else if (line.align === 'center') {
+    // Separador de día: centrado.
+    const lw = visibleWidth(text);
+    const pad = Math.max(0, Math.floor((width - lw) / 2));
+    text = ' '.repeat(pad) + text;
+  } else {
+    text = line.inverse ? padEndVisible(line.text, width) : line.text;
+  }
+
   return (
     <Text
       key={keyIndex}
-      color={toneColor(line.tone)}
-      bold={line.bold}
+      color={color}
+      bold={bold}
       italic={line.italic}
-      inverse={line.inverse}
+      inverse={inverse}
       wrap="truncate-end"
     >
       {text}
@@ -331,10 +375,20 @@ function NewChatView({ prompt, width, height }: { prompt: string; width: number;
 // ------------------------------------------------------------------ App
 
 export function App({ controller }: { controller: AppController }) {
-  const snapshot = useSyncExternalStore(controller.subscribe, controller.getSnapshot);
   const { columns, rows } = useWindowSize();
   const { exit } = useApp();
   const [nowMs, setNowMs] = useState(() => Date.now());
+
+  // Snapshot del controller: se lee de forma reactiva. Cada vez que el
+  // controller emite 'change' (mensaje enviado/recibido, lectura, reacción,
+  // edición, etc.) forzamos un re-render para que Ink dibuje la nueva pantalla.
+  // useSyncExternalStore no se propaga de forma fiable en Ink, así que usamos
+  // useState + useEffect como mecanismo más robusto.
+  const [snapshot, setSnapshot] = useState(() => controller.getSnapshot());
+  useEffect(() => {
+    const unsub = controller.subscribe(() => setSnapshot(controller.getSnapshot()));
+    return unsub;
+  }, [controller]);
 
   // El foco inicial siempre es la lista; al abrir un chat el efecto inferior pasa a la conversación.
   const [focus, setFocus] = useState<Focus>('sidebar');
@@ -1068,8 +1122,9 @@ export function App({ controller }: { controller: AppController }) {
     let presenceLabel = '';
     if (presence?.composing) presenceLabel = ' · escribiendo…';
     else if (presence?.recording) presenceLabel = ' · grabando audio…';
+    const chatAvatar = initials(activeChat.displayName);
     const titleText = fitRow(
-      `${activeChat.displayName}${activeChat.archived ? '  [archivado]' : ''}${activeChat.isGroup ? '  (grupo)' : ''}${presenceLabel}`,
+      `${chatAvatar}  ${activeChat.displayName}${activeChat.archived ? '  [archivado]' : ''}${activeChat.isGroup ? '  (grupo)' : ''}${presenceLabel}`,
       '',
       rightInnerW,
     );
@@ -1081,6 +1136,9 @@ export function App({ controller }: { controller: AppController }) {
       <>
         <Text bold color={theme.brand} wrap="truncate-end">
           {titleText}
+        </Text>
+        <Text dimColor wrap="truncate-end">
+          {'─'.repeat(Math.max(1, Math.min(rightInnerW, 40)))}
         </Text>
         <Box flexDirection="column" height={messagesHeight} overflowY="hidden">
           {visible.length === 0 ? (
@@ -1143,9 +1201,12 @@ export function App({ controller }: { controller: AppController }) {
           </>
         ) : (
           <>
+            <Text dimColor wrap="truncate-end">
+              {'─'.repeat(Math.max(1, Math.min(rightInnerW, 40)))}
+            </Text>
             <Box
               borderStyle="round"
-              borderColor={focus === 'conversation' ? theme.accent : theme.border}
+              borderColor={focus === 'conversation' ? theme.borderActive : theme.borderMuted}
               height={quotedMessage ? 4 : 3}
               width={rightInnerW}
               flexDirection="column"
